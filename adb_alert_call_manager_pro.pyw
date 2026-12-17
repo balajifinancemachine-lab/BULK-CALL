@@ -29,7 +29,6 @@ import json
 import logging
 import os
 import platform
-import queue
 import re
 import shutil
 import subprocess
@@ -45,17 +44,28 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-try:
-    import customtkinter as ctk
-    CTK = True
-except (ImportError, ModuleNotFoundError):
-    CTK = False
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-
-if CTK:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QKeySequence, QPalette, QShortcut, QTextCursor
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / "tools"
@@ -803,28 +813,39 @@ def _dial_mmi_and_dismiss(serial: str, mmi: str, wait_s: float = 3.5):
         time.sleep(0.2)
 
 
+class _WorkerThread(QThread):
+    """Generic QThread wrapper that runs a callable and cleans up safely."""
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self):
+        self._fn()
+
+
 class CallDivertGuard:
     """
     Carrier-Level Call Divert Guard.
     On start: dials *21*<divert_number># to set unconditional call forwarding at
     the network level (no ringing on the device at all).
     On stop (manual or completion): automatically dials ##21# to cancel all diverts.
-    The MMI codes are sent from a background thread so the UI never freezes.
+    The MMI codes are sent from a background QThread so the UI never freezes.
     A threading.Event (_ready) is set once the divert MMI completes, so the
     bulk runner can wait for the divert to be confirmed before the first call.
     """
+
     def __init__(self, app):
         self.app = app
         self.active = False
         self.divert_number = ""
-        self._ready = threading.Event()  # Set after divert MMI completes
+        self._ready = threading.Event()
 
     def start(self, divert_number: str):
         """Activate unconditional call divert to divert_number (runs in background)."""
         if not self.app.serial:
-            self._ready.set()  # Don't block if no device
+            self._ready.set()
             return
-        # Strip '+' so the MMI code is well-formed for all Android dialers
         safe_num = _mmi_safe_number(divert_number)
         self.divert_number = divert_number
         mmi = f"*21*{safe_num}#"
@@ -844,9 +865,9 @@ class CallDivertGuard:
             finally:
                 self._ready.set()
 
-        threading.Thread(target=_do, daemon=True).start()
+        self.app.run_in_worker(_do)
         self.active = True
-        self.app.q.put(("guard_state", True))
+        self.app.guard_state_signal.emit(True)
 
     def wait_ready(self, timeout: float = 10.0):
         """Block until the divert MMI has completed (or timeout). Called from bulk thread."""
@@ -857,9 +878,9 @@ class CallDivertGuard:
         if not self.active:
             return
         self.active = False
-        self._ready.set()  # Unblock any waiting thread
+        self._ready.set()
         with contextlib.suppress(Exception):
-            self.app.q.put(("guard_state", False))
+            self.app.guard_state_signal.emit(False)
         if not self.app.serial:
             return
         serial = self.app.serial
@@ -873,406 +894,711 @@ class CallDivertGuard:
             except Exception as exc:  # noqa: BLE001
                 LOGGER.error("Cancel divert MMI error: %s", exc)
 
-        threading.Thread(target=_do, daemon=True).start()
+        self.app.run_in_worker(_do)
 
-class App:
-    def __init__(self):
-        self.root = ctk.CTk() if CTK else tk.Tk()
 
-        if CTK:
-            ctk.set_appearance_mode("dark")
-            ctk.set_default_color_theme("blue")
+DARK_STYLESHEET = """
+QMainWindow, QDialog {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QFrame#Card {
+    background-color: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+}
+QFrame#SubCard {
+    background-color: #182235;
+    border: 1px solid #263349;
+    border-radius: 8px;
+}
+QFrame#WarnBanner {
+    background-color: #7a1e1e;
+    border: 1px solid #991b1b;
+    border-radius: 8px;
+}
+QLabel {
+    color: #e2e8f0;
+    background: transparent;
+}
+QLabel#TitleLabel {
+    font-size: 20px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+QLabel#SectionTitle {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: #94a3b8;
+}
+QLabel#MutedLabel {
+    color: #94a3b8;
+    font-size: 11px;
+}
+QLabel#MonoInfo {
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 11px;
+    color: #cbd5e1;
+    background-color: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 8px;
+}
+QLineEdit, QComboBox, QPlainTextEdit {
+    background-color: #0f172a;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 8px;
+    selection-background-color: #2563eb;
+}
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {
+    border: 1px solid #38bdf8;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+QComboBox QAbstractItemView {
+    background-color: #0f172a;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    selection-background-color: #2563eb;
+}
+QPushButton {
+    background-color: #2563eb;
+    color: #ffffff;
+    border: 1px solid #1d4ed8;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #1d4ed8;
+}
+QPushButton:pressed {
+    background-color: #1e40af;
+}
+QPushButton:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+    border-color: #1e293b;
+}
+QPushButton#SecondaryBtn {
+    background-color: #334155;
+    border-color: #475569;
+}
+QPushButton#SecondaryBtn:hover {
+    background-color: #475569;
+}
+QPushButton#SuccessBtn {
+    background-color: #1f7a42;
+    border-color: #166534;
+}
+QPushButton#SuccessBtn:hover {
+    background-color: #186134;
+}
+QPushButton#DangerBtn {
+    background-color: #8a2525;
+    border-color: #991b1b;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #6e1d1d;
+}
+QPushButton#DangerBtn:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+    border-color: #1e293b;
+}
+QPushButton#WarningBtn {
+    background-color: #b25d18;
+    border-color: #9a4f14;
+}
+QPushButton#WarningBtn:hover {
+    background-color: #8f4a13;
+}
+QCheckBox {
+    color: #e2e8f0;
+    spacing: 8px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #475569;
+    background-color: #0f172a;
+}
+QCheckBox::indicator:checked {
+    background-color: #2563eb;
+    border-color: #3b82f6;
+}
+QProgressBar {
+    background-color: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    height: 14px;
+}
+QProgressBar::chunk {
+    background-color: #22c55e;
+    border-radius: 5px;
+}
+"""
 
-        self.root.title("ADB Device Alert & Bulk Call Console PRO")
-        self.root.geometry("1280x920")
-        self.root.minsize(1080, 760)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
-        self.q = queue.Queue()
-        self.serial = None
+class DivertNumberDialog(QDialog):
+    """Modal dialog prompting for the carrier call-divert target number."""
+
+    def __init__(self, parent=None, title="Call Divert"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setFixedSize(460, 200)
+        self.setModal(True)
+        self.setStyleSheet(DARK_STYLESHEET)
+        self.result_value: str | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(8)
+
+        lbl_title = QLabel("Enter the number to forward ALL incoming calls to:")
+        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #f8fafc;")
+        layout.addWidget(lbl_title)
+
+        lbl_sub = QLabel("Carrier sets *21*<number># divert — no incoming ring on device.")
+        lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_sub.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        layout.addWidget(lbl_sub)
+
+        self.entry = QLineEdit()
+        self.entry.setText(str(CONFIG.get("last_divert_number", "")))
+        self.entry.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.entry.setStyleSheet("font-size: 16px; padding: 6px 10px;")
+        self.entry.selectAll()
+        layout.addWidget(self.entry)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        ok_btn = QPushButton("Set Divert & Start")
+        ok_btn.setObjectName("SuccessBtn")
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(self._on_ok)
+
+        skip_btn = QPushButton("Skip Divert (Direct)")
+        skip_btn.setObjectName("SecondaryBtn")
+        skip_btn.clicked.connect(self._on_skip)
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+
+        btn_row.addWidget(ok_btn)
+        btn_row.addWidget(skip_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+        self.entry.returnPressed.connect(self._on_ok)
+        self.entry.setFocus()
+
+    def _on_ok(self):
+        val = self.entry.text().strip()
+        n = normalize_number(val)
+        if not n or n.startswith(("*", "#")):
+            QMessageBox.critical(
+                self,
+                "Invalid Number",
+                f"Please enter a valid phone number (digits only, e.g. 9820806052).\nReceived: {val!r}",
+            )
+            return
+        self.result_value = n
+        self.accept()
+
+    def _on_skip(self):
+        self.result_value = ""
+        self.accept()
+
+
+class App(QMainWindow):
+    status_signal = pyqtSignal(str)
+    tools_signal = pyqtSignal(bool, bool)
+    devices_signal = pyqtSignal(list)
+    info_signal = pyqtSignal(str)
+    state_signal = pyqtSignal(str)
+    guard_state_signal = pyqtSignal(bool)
+    log_signal = pyqtSignal(str)
+    bulk_progress_signal = pyqtSignal(int, int, str, str)
+    single_done_signal = pyqtSignal()
+    bulk_done_signal = pyqtSignal()
+    _spawn_worker_signal = pyqtSignal(object)
+
+    def __init__(self, start_bootstrap: bool = True):
+        super().__init__()
+        self.setWindowTitle("ADB Device Alert & Bulk Call Console PRO")
+        self.resize(1280, 920)
+        self.setMinimumSize(1080, 760)
+        self.setStyleSheet(DARK_STYLESHEET)
+
+        self.serial: str | None = None
         self.device_auth_state = "unknown"
-        self.numbers = []
+        self.numbers: list[str] = []
         self.current_call_active = False
+        self._active_workers: set[QThread] = set()
+        self._worker_lock = threading.Lock()
 
         # Threading and control events
         self.stop_test = threading.Event()
         self.bulk_paused = threading.Event()
-        self.test_thread = None
-        self.bulk_thread = None
+        self.test_worker: QThread | None = None
+        self.bulk_worker: QThread | None = None
 
         # Carrier call divert guard
         self.call_guard = CallDivertGuard(self)
 
         self.build_ui()
+        self._connect_signals()
 
         # Keyboard shortcuts
-        self.root.bind("<F5>", lambda e: self.refresh())
-        self.root.bind("<Control-O>", lambda e: self.import_file())
-        self.root.bind("<Escape>", lambda e: self.stop_all())
+        QShortcut(QKeySequence("F5"), self, activated=self.refresh)
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.import_file)
+        QShortcut(QKeySequence("Escape"), self, activated=self.stop_all)
 
-        self.root.after(150, self.process_queue)
-        threading.Thread(target=self.bootstrap_worker, daemon=True).start()
+        if start_bootstrap:
+            QTimer.singleShot(0, self.start_bootstrap)
 
-    def button(self, parent, text, command, **kw):
-        if CTK:
-            return ctk.CTkButton(parent, text=text, command=command, **kw)
-        return ttk.Button(parent, text=text, command=command)
+    def _connect_signals(self):
+        self.status_signal.connect(self._on_status)
+        self.tools_signal.connect(self._on_tools)
+        self.devices_signal.connect(self._on_devices)
+        self.info_signal.connect(self._on_info)
+        self.state_signal.connect(self._on_state)
+        self.guard_state_signal.connect(self._on_guard_state)
+        self.log_signal.connect(self._on_log)
+        self.bulk_progress_signal.connect(self._on_bulk_progress)
+        self.single_done_signal.connect(self._on_single_done)
+        self.bulk_done_signal.connect(self._on_bulk_done)
+        self._spawn_worker_signal.connect(self._start_worker_on_main)
+
+    def run_in_worker(self, fn) -> QThread | None:
+        """
+        Launch a callable on a QThread. Safe to call from any thread:
+        if called from a background thread, dispatches creation to the GUI thread.
+        """
+        if threading.current_thread() is threading.main_thread():
+            return self._start_worker_on_main(fn)
+        self._spawn_worker_signal.emit(fn)
+        return None
+
+    def _start_worker_on_main(self, fn) -> QThread:
+        worker = _WorkerThread(fn, parent=self)
+        with self._worker_lock:
+            self._active_workers.add(worker)
+
+        def _cleanup():
+            with self._worker_lock:
+                self._active_workers.discard(worker)
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup)
+        worker.start()
+        return worker
 
     def build_ui(self):
-        if CTK:
-            self.root.grid_columnconfigure(0, weight=1)
-            self.root.grid_rowconfigure(1, weight=1)
-            self.root.grid_rowconfigure(2, weight=0)
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(14, 12, 14, 12)
+        root_layout.setSpacing(10)
 
-            # TOP HEADER
-            head = ctk.CTkFrame(self.root, corner_radius=12)
-            head.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
-            head.grid_columnconfigure(1, weight=1)
+        # TOP HEADER
+        head = QFrame()
+        head.setObjectName("Card")
+        head_layout = QHBoxLayout(head)
+        head_layout.setContentsMargins(16, 10, 16, 10)
+        head_layout.setSpacing(12)
 
-            title_box = ctk.CTkFrame(head, fg_color="transparent")
-            title_box.grid(row=0, column=0, padx=16, pady=10, sticky="w")
-            ctk.CTkLabel(
-                title_box, text="ADB Alert & Bulk Call Console PRO",
-                font=ctk.CTkFont(size=22, weight="bold")
-            ).pack(anchor="w")
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title_lbl = QLabel("ADB Alert & Bulk Call Console PRO")
+        title_lbl.setObjectName("TitleLabel")
+        title_box.addWidget(title_lbl)
 
-            self.tool_status = ctk.CTkLabel(
-                title_box, text="Bootstrapping ADB & scrcpy…", text_color="gray70",
-                font=ctk.CTkFont(size=12)
-            )
-            self.tool_status.pack(anchor="w")
+        self.tool_status = QLabel("Bootstrapping ADB & scrcpy…")
+        self.tool_status.setObjectName("MutedLabel")
+        title_box.addWidget(self.tool_status)
+        head_layout.addLayout(title_box, stretch=1)
 
-            # Call divert guard indicator in header
-            guard_box = ctk.CTkFrame(head, fg_color="transparent")
-            guard_box.grid(row=0, column=1, padx=10, pady=10)
-            self.guard_badge = ctk.CTkLabel(
-                guard_box, text="Call Divert: ✅ OFF (Normal)",
-                font=ctk.CTkFont(size=12, weight="bold"), text_color="#4ade80"
-            )
-            self.guard_badge.pack(side="left", padx=8)
+        # Call divert guard indicator in header
+        self.guard_badge = QLabel("Call Divert: ✅ OFF (Normal)")
+        self.guard_badge.setStyleSheet("font-size: 12px; font-weight: 700; color: #4ade80;")
+        head_layout.addWidget(self.guard_badge)
 
-            btn_box = ctk.CTkFrame(head, fg_color="transparent")
-            btn_box.grid(row=0, column=2, padx=14, pady=10)
-            self.device_status = ctk.CTkLabel(btn_box, text="0 device(s)", font=ctk.CTkFont(size=12))
-            self.device_status.pack(side="left", padx=6)
-            ctk.CTkButton(btn_box, text="Refresh (F5)", command=self.refresh, width=105).pack(side="left", padx=3)
-            self.auth_prompt_btn = ctk.CTkButton(
-                btn_box, text="Prompt Re-Auth", command=self.reconnect_action,
-                width=125, fg_color="#b25d18", hover_color="#8f4a13"
-            )
-            self.auth_prompt_btn.pack(side="left", padx=3)
+        head_layout.addSpacing(12)
 
-            # UNAUTHORIZED WARNING BANNER (Hidden by default)
-            self.warn_banner = ctk.CTkFrame(self.root, fg_color="#7a1e1e", corner_radius=8)
-            self.warn_label = ctk.CTkLabel(
-                self.warn_banner,
-                text="⚠️ DEVICE UNAUTHORIZED: Check phone screen, check 'Always allow from this computer' and tap 'Allow'.",
-                font=ctk.CTkFont(weight="bold", size=13), text_color="#ffffff"
-            )
-            self.warn_label.pack(side="left", padx=16, pady=8)
-            ctk.CTkButton(
-                self.warn_banner, text="Click to Re-Prompt Phone",
-                command=self.reconnect_action, width=160,
-                fg_color="#a83232", hover_color="#822020"
-            ).pack(side="right", padx=14, pady=6)
+        self.device_status = QLabel("0 device(s)")
+        self.device_status.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        head_layout.addWidget(self.device_status)
 
-            # MAIN CONTENT GRID
-            main = ctk.CTkFrame(self.root, corner_radius=12)
-            main.grid(row=1, column=0, sticky="nsew", padx=14, pady=6)
-            main.grid_columnconfigure(0, weight=5)
-            main.grid_columnconfigure(1, weight=6)
-            main.grid_rowconfigure(0, weight=1)
+        refresh_btn = QPushButton("Refresh (F5)")
+        refresh_btn.setMinimumWidth(105)
+        refresh_btn.clicked.connect(self.refresh)
+        head_layout.addWidget(refresh_btn)
 
-            # --- LEFT COLUMN ---
-            left_col = ctk.CTkFrame(main, fg_color="transparent")
-            left_col.grid(row=0, column=0, sticky="nsew", padx=(10, 6), pady=10)
-            left_col.grid_rowconfigure(1, weight=1)
-            left_col.grid_columnconfigure(0, weight=1)
+        self.auth_prompt_btn = QPushButton("Prompt Re-Auth")
+        self.auth_prompt_btn.setObjectName("WarningBtn")
+        self.auth_prompt_btn.setMinimumWidth(125)
+        self.auth_prompt_btn.clicked.connect(self.reconnect_action)
+        head_layout.addWidget(self.auth_prompt_btn)
 
-            # Device Card
-            dev_frame = ctk.CTkFrame(left_col, corner_radius=10)
-            dev_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-            ctk.CTkLabel(dev_frame, text="TARGET DEVICE", font=ctk.CTkFont(size=13, weight="bold")).pack(
-                anchor="w", padx=12, pady=(8, 4)
-            )
-            self.device_var = tk.StringVar()
-            self.device_combo = ctk.CTkComboBox(
-                dev_frame, variable=self.device_var, values=[],
-                command=lambda _: self.select_device(), height=32
-            )
-            self.device_combo.pack(fill="x", padx=12, pady=4)
-            self.info = ctk.CTkLabel(dev_frame, text="No device selected", justify="left", font=ctk.CTkFont(family="Consolas", size=11))
-            self.info.pack(anchor="w", padx=12, pady=4)
+        root_layout.addWidget(head)
 
-            act_row = ctk.CTkFrame(dev_frame, fg_color="transparent")
-            act_row.pack(fill="x", padx=12, pady=(4, 6))
-            self.screen_btn = ctk.CTkButton(act_row, text="Live Screen (scrcpy)", command=self.open_screen, height=36)
-            self.screen_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
-            self.reject_btn = ctk.CTkButton(
-                act_row, text="Manual Reject / End", command=self.reject_call, height=36,
-                fg_color="#8a2525", hover_color="#6e1d1d"
-            )
-            self.reject_btn.pack(side="left", fill="x", expand=True, padx=4)
+        # UNAUTHORIZED WARNING BANNER (Hidden by default)
+        self.warn_banner = QFrame()
+        self.warn_banner.setObjectName("WarnBanner")
+        warn_layout = QHBoxLayout(self.warn_banner)
+        warn_layout.setContentsMargins(14, 8, 14, 8)
+        self.warn_label = QLabel(
+            "⚠️ DEVICE UNAUTHORIZED: Check phone screen, check 'Always allow from this computer' and tap 'Allow'."
+        )
+        self.warn_label.setWordWrap(True)
+        self.warn_label.setStyleSheet("font-weight: 700; font-size: 13px; color: #ffffff;")
+        warn_layout.addWidget(self.warn_label, stretch=1)
 
-            # Carrier call diversion helper row
-            div_row = ctk.CTkFrame(dev_frame, fg_color="transparent")
-            div_row.pack(fill="x", padx=12, pady=(0, 6))
-            ctk.CTkButton(
-                div_row, text="Manual Divert (*21*)", command=self.prompt_divert_calls,
-                height=28, fg_color="#334155", hover_color="#1e293b", font=ctk.CTkFont(size=11)
-            ).pack(side="left", fill="x", expand=True, padx=(0, 4))
-            ctk.CTkButton(
-                div_row, text="Cancel Divert (##21#)", command=self.cancel_divert_calls,
-                height=28, fg_color="#334155", hover_color="#1e293b", font=ctk.CTkFont(size=11)
-            ).pack(side="left", fill="x", expand=True, padx=4)
+        reprompt_btn = QPushButton("Click to Re-Prompt Phone")
+        reprompt_btn.setObjectName("DangerBtn")
+        reprompt_btn.setMinimumWidth(170)
+        reprompt_btn.clicked.connect(self.reconnect_action)
+        warn_layout.addWidget(reprompt_btn)
+        self.warn_banner.setVisible(False)
+        root_layout.addWidget(self.warn_banner)
 
-            self.state_badge = ctk.CTkLabel(
-                dev_frame, text="Call state: IDLE", font=ctk.CTkFont(weight="bold", size=12),
-                text_color="#4ade80"
-            )
-            self.state_badge.pack(anchor="w", padx=12, pady=(0, 6))
+        # MAIN CONTENT GRID (LEFT 5 : RIGHT 6)
+        main_row = QHBoxLayout()
+        main_row.setSpacing(10)
 
-            # Numbers Card
-            nums_frame = ctk.CTkFrame(left_col, corner_radius=10)
-            nums_frame.grid(row=1, column=0, sticky="nsew")
-            nums_frame.grid_rowconfigure(2, weight=1)
-            nums_frame.grid_columnconfigure(0, weight=1)
+        # --- LEFT COLUMN ---
+        left_col = QVBoxLayout()
+        left_col.setSpacing(10)
 
-            nums_top = ctk.CTkFrame(nums_frame, fg_color="transparent")
-            nums_top.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
-            ctk.CTkLabel(nums_top, text="NUMBER QUEUE", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
-            self.num_label = ctk.CTkLabel(nums_top, text="0 unique numbers", font=ctk.CTkFont(size=12, weight="bold"), text_color="cyan")
-            self.num_label.pack(side="right")
+        # Device Card
+        dev_frame = QFrame()
+        dev_frame.setObjectName("Card")
+        dev_layout = QVBoxLayout(dev_frame)
+        dev_layout.setContentsMargins(12, 10, 12, 10)
+        dev_layout.setSpacing(8)
 
-            btn_nums = ctk.CTkFrame(nums_frame, fg_color="transparent")
-            btn_nums.grid(row=1, column=0, sticky="ew", padx=10, pady=2)
-            ctk.CTkButton(btn_nums, text="Import (TXT/CSV/VCF)", command=self.import_file, width=140, height=30).pack(side="left", padx=(0, 4))
-            ctk.CTkButton(btn_nums, text="Sync from Box", command=self.sync_numbers_from_box, width=105, height=30).pack(side="left", padx=2)
-            ctk.CTkButton(btn_nums, text="Clear", command=self.clear_numbers, width=65, height=30, fg_color=("gray65", "gray30")).pack(side="left", padx=2)
+        dev_title = QLabel("TARGET DEVICE")
+        dev_title.setObjectName("SectionTitle")
+        dev_layout.addWidget(dev_title)
 
-            self.number_box = ctk.CTkTextbox(nums_frame, font=ctk.CTkFont(family="Consolas", size=12))
-            self.number_box.grid(row=2, column=0, sticky="nsew", padx=10, pady=(4, 8))
+        self.device_combo = QComboBox()
+        self.device_combo.setMinimumHeight(32)
+        self.device_combo.currentIndexChanged.connect(lambda _: self.select_device())
+        dev_layout.addWidget(self.device_combo)
 
-            # --- RIGHT COLUMN ---
-            right_col = ctk.CTkFrame(main, corner_radius=10)
-            right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 10), pady=10)
-            right_col.grid_columnconfigure(0, weight=1)
+        self.info = QLabel("No device selected")
+        self.info.setObjectName("MonoInfo")
+        self.info.setWordWrap(True)
+        self.info.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        dev_layout.addWidget(self.info)
 
-            ctk.CTkLabel(right_col, text="CALL SETTINGS & EXECUTION", font=ctk.CTkFont(size=14, weight="bold")).pack(
-                anchor="w", padx=14, pady=(10, 6)
-            )
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.screen_btn = QPushButton("Live Screen (scrcpy)")
+        self.screen_btn.setMinimumHeight(36)
+        self.screen_btn.clicked.connect(self.open_screen)
+        act_row.addWidget(self.screen_btn, stretch=1)
 
-            # Settings Grid
-            self.dial_var = tk.StringVar(value=str(CONFIG["dial_timeout_seconds"]))
-            self.call_dur_var = tk.StringVar(value=str(CONFIG["call_duration_seconds"]))
-            self.post_var = tk.StringVar(value=str(CONFIG["post_call_delay_seconds"]))
-            self.idle_var = tk.StringVar(value=str(CONFIG["wait_for_idle_seconds"]))
-            self.call_vol_var = tk.StringVar(value=str(CONFIG["call_volume_percent"]))
-            self.media_vol_var = tk.StringVar(value=str(CONFIG["media_volume_percent"]))
-            self.country_code_var = tk.StringVar(value=str(CONFIG.get("country_code", "91")))
-            self.speaker_var = tk.BooleanVar(value=bool(CONFIG["speaker_on"]))
+        self.reject_btn = QPushButton("Manual Reject / End")
+        self.reject_btn.setObjectName("DangerBtn")
+        self.reject_btn.setMinimumHeight(36)
+        self.reject_btn.clicked.connect(self.reject_call)
+        act_row.addWidget(self.reject_btn, stretch=1)
+        dev_layout.addLayout(act_row)
 
-            grid = ctk.CTkFrame(right_col, fg_color="transparent")
-            grid.pack(fill="x", padx=14, pady=4)
-            labels = [
-                ("Dial timeout (s):", self.dial_var),
-                ("Call duration (s):", self.call_dur_var),
-                ("Delay after call (s):", self.post_var),
-                ("Wait for idle (s):", self.idle_var),
-                ("Call volume (%):", self.call_vol_var),
-                ("Country code:", self.country_code_var),
-            ]
-            for i, (lbl, var) in enumerate(labels):
-                rr = i // 2
-                cc = (i % 2) * 2
-                ctk.CTkLabel(grid, text=lbl, font=ctk.CTkFont(size=12)).grid(row=rr, column=cc, sticky="w", padx=(0, 4), pady=5)
-                ctk.CTkEntry(grid, textvariable=var, width=80).grid(row=rr, column=cc + 1, sticky="w", padx=(0, 14), pady=5)
+        div_row = QHBoxLayout()
+        div_row.setSpacing(8)
+        divert_btn = QPushButton("Manual Divert (*21*)")
+        divert_btn.setObjectName("SecondaryBtn")
+        divert_btn.setMinimumHeight(28)
+        divert_btn.clicked.connect(self.prompt_divert_calls)
+        div_row.addWidget(divert_btn, stretch=1)
 
-            opts_row = ctk.CTkFrame(right_col, fg_color="transparent")
-            opts_row.pack(fill="x", padx=14, pady=4)
+        cancel_divert_btn = QPushButton("Cancel Divert (##21#)")
+        cancel_divert_btn.setObjectName("SecondaryBtn")
+        cancel_divert_btn.setMinimumHeight(28)
+        cancel_divert_btn.clicked.connect(self.cancel_divert_calls)
+        div_row.addWidget(cancel_divert_btn, stretch=1)
+        dev_layout.addLayout(div_row)
 
-            ctk.CTkCheckBox(
-                opts_row, text="Enable speakerphone",
-                variable=self.speaker_var
-            ).pack(side="left", padx=(0, 12))
+        self.state_badge = QLabel("Call state: IDLE")
+        self.state_badge.setStyleSheet("font-weight: 700; font-size: 12px; color: #4ade80;")
+        dev_layout.addWidget(self.state_badge)
 
-            # SINGLE TEST CALL SECTION
-            single_box = ctk.CTkFrame(right_col, fg_color=("gray85", "gray20"), corner_radius=8)
-            single_box.pack(fill="x", padx=14, pady=6)
-            ctk.CTkLabel(single_box, text="Single Test Call", font=ctk.CTkFont(weight="bold", size=12)).pack(anchor="w", padx=10, pady=(6, 2))
+        left_col.addWidget(dev_frame)
 
-            callrow = ctk.CTkFrame(single_box, fg_color="transparent")
-            callrow.pack(fill="x", padx=10, pady=(0, 8))
-            self.test_number_var = tk.StringVar()
-            ctk.CTkEntry(callrow, textvariable=self.test_number_var,
-                         placeholder_text="Enter number (e.g. 9820806052)").pack(
-                side="left", fill="x", expand=True, padx=(0, 8)
-            )
-            self.single_call_btn = ctk.CTkButton(
-                callrow, text="TEST CALL", command=self.test_single_call, height=36, width=120
-            )
-            self.single_call_btn.pack(side="left")
+        # Numbers Card
+        nums_frame = QFrame()
+        nums_frame.setObjectName("Card")
+        nums_layout = QVBoxLayout(nums_frame)
+        nums_layout.setContentsMargins(12, 10, 12, 10)
+        nums_layout.setSpacing(8)
 
-            # BULK CALL RUNNER SECTION
-            bulk_box = ctk.CTkFrame(right_col, fg_color=("gray85", "gray20"), corner_radius=8)
-            bulk_box.pack(fill="x", padx=14, pady=6)
-            ctk.CTkLabel(bulk_box, text="Bulk Call Runner", font=ctk.CTkFont(weight="bold", size=13)).pack(anchor="w", padx=10, pady=(8, 2))
+        nums_top = QHBoxLayout()
+        nums_title = QLabel("NUMBER QUEUE")
+        nums_title.setObjectName("SectionTitle")
+        nums_top.addWidget(nums_title)
+        nums_top.addStretch(1)
+        self.num_label = QLabel("0 unique numbers")
+        self.num_label.setStyleSheet("font-size: 12px; font-weight: 700; color: #38bdf8;")
+        nums_top.addWidget(self.num_label)
+        nums_layout.addLayout(nums_top)
 
-            self.bulk_status_label = ctk.CTkLabel(
-                bulk_box, text="Ready. Import or paste numbers to begin.",
-                font=ctk.CTkFont(size=12, weight="bold"), text_color="cyan"
-            )
-            self.bulk_status_label.pack(anchor="w", padx=10, pady=2)
+        btn_nums = QHBoxLayout()
+        btn_nums.setSpacing(6)
+        import_btn = QPushButton("Import (TXT/CSV/VCF)")
+        import_btn.setMinimumHeight(30)
+        import_btn.clicked.connect(self.import_file)
+        btn_nums.addWidget(import_btn)
 
-            self.bulk_progress = ctk.CTkProgressBar(bulk_box, height=14)
-            self.bulk_progress.pack(fill="x", padx=10, pady=6)
-            self.bulk_progress.set(0)
+        sync_btn = QPushButton("Sync from Box")
+        sync_btn.setMinimumHeight(30)
+        sync_btn.clicked.connect(self.sync_numbers_from_box)
+        btn_nums.addWidget(sync_btn)
 
-            bulk_actions = ctk.CTkFrame(bulk_box, fg_color="transparent")
-            bulk_actions.pack(fill="x", padx=10, pady=(4, 10))
+        clear_btn = QPushButton("Clear")
+        clear_btn.setObjectName("SecondaryBtn")
+        clear_btn.setMinimumHeight(30)
+        clear_btn.clicked.connect(self.clear_numbers)
+        btn_nums.addWidget(clear_btn)
+        btn_nums.addStretch(1)
+        nums_layout.addLayout(btn_nums)
 
-            self.start_bulk_btn = ctk.CTkButton(
-                bulk_actions, text="START BULK CALLS", command=self.start_bulk_calls,
-                height=38, fg_color="#1f7a42", hover_color="#186134"
-            )
-            self.start_bulk_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.number_box = QPlainTextEdit()
+        self.number_box.setFont(QFont("Consolas", 11))
+        self.number_box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.number_box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.number_box.setPlaceholderText("Paste phone numbers here (one per line or comma-separated)...")
+        nums_layout.addWidget(self.number_box, stretch=1)
 
-            self.pause_bulk_btn = ctk.CTkButton(
-                bulk_actions, text="Pause", command=self.toggle_pause_bulk,
-                height=38, width=80, state="disabled"
-            )
-            self.pause_bulk_btn.pack(side="left", padx=4)
+        left_col.addWidget(nums_frame, stretch=1)
+        main_row.addLayout(left_col, stretch=5)
 
-            self.stop_btn = ctk.CTkButton(
-                bulk_actions, text="STOP ALL", command=self.stop_all,
-                height=38, width=100, fg_color="#8a2525", hover_color="#6e1d1d", state="disabled"
-            )
-            self.stop_btn.pack(side="left", padx=(4, 0))
+        # --- RIGHT COLUMN ---
+        right_frame = QFrame()
+        right_frame.setObjectName("Card")
+        right_col = QVBoxLayout(right_frame)
+        right_col.setContentsMargins(14, 12, 14, 12)
+        right_col.setSpacing(10)
 
-            ctk.CTkLabel(
-                right_col,
-                text="Shortcuts: F5 = Refresh Devices | Ctrl+O = Import | Esc = Stop All",
-                text_color="gray60", font=ctk.CTkFont(size=11)
-            ).pack(anchor="w", padx=14, pady=(6, 4))
+        settings_title = QLabel("CALL SETTINGS & EXECUTION")
+        settings_title.setObjectName("SectionTitle")
+        right_col.addWidget(settings_title)
 
-            # LOGS PANEL AT BOTTOM
-            logs = ctk.CTkFrame(self.root, corner_radius=12)
-            logs.grid(row=2, column=0, sticky="ew", padx=14, pady=(6, 12))
+        # Settings Grid
+        self.dial_edit = QLineEdit(str(CONFIG["dial_timeout_seconds"]))
+        self.call_dur_edit = QLineEdit(str(CONFIG["call_duration_seconds"]))
+        self.post_edit = QLineEdit(str(CONFIG["post_call_delay_seconds"]))
+        self.idle_edit = QLineEdit(str(CONFIG["wait_for_idle_seconds"]))
+        self.call_vol_edit = QLineEdit(str(CONFIG["call_volume_percent"]))
+        self.country_code_edit = QLineEdit(str(CONFIG.get("country_code", "91")))
+        self._media_volume_percent = int(CONFIG.get("media_volume_percent", 60))
 
-            log_header = ctk.CTkFrame(logs, fg_color="transparent")
-            log_header.pack(fill="x", padx=12, pady=(6, 2))
-            ctk.CTkLabel(log_header, text="ACTIVITY LOG", font=ctk.CTkFont(size=12, weight="bold")).pack(side="left")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+        fields = [
+            ("Dial timeout (s):", self.dial_edit),
+            ("Call duration (s):", self.call_dur_edit),
+            ("Delay after call (s):", self.post_edit),
+            ("Wait for idle (s):", self.idle_edit),
+            ("Call volume (%):", self.call_vol_edit),
+            ("Country code:", self.country_code_edit),
+        ]
+        for i, (lbl_text, edit) in enumerate(fields):
+            rr = i // 2
+            cc = (i % 2) * 2
+            lbl = QLabel(lbl_text)
+            edit.setMaximumWidth(95)
+            grid.addWidget(lbl, rr, cc)
+            grid.addWidget(edit, rr, cc + 1)
+        grid.setColumnStretch(4, 1)
+        right_col.addLayout(grid)
 
-            btn_log_group = ctk.CTkFrame(log_header, fg_color="transparent")
-            btn_log_group.pack(side="right")
-            ctk.CTkButton(btn_log_group, text="Open Operations Log", command=lambda: self.open_log_file(OPERATIONS_LOG_FILE), width=130, height=24).pack(side="left", padx=2)
-            ctk.CTkButton(btn_log_group, text="Open Error Log", command=lambda: self.open_log_file(ERROR_LOG_FILE), width=100, height=24, fg_color="#8a2525").pack(side="left", padx=2)
-            ctk.CTkButton(btn_log_group, text="Open Logs Folder", command=lambda: os.startfile(str(LOG_DIR)), width=110, height=24, fg_color="#334155").pack(side="left", padx=2)
-            ctk.CTkButton(btn_log_group, text="Clear Box", command=self.clear_log, width=70, height=24).pack(side="left", padx=2)
+        self.speaker_checkbox = QCheckBox("Enable speakerphone")
+        self.speaker_checkbox.setChecked(bool(CONFIG["speaker_on"]))
+        right_col.addWidget(self.speaker_checkbox)
 
-            self.logbox = ctk.CTkTextbox(logs, height=130, font=ctk.CTkFont(family="Consolas", size=11))
-            self.logbox.pack(fill="both", expand=True, padx=12, pady=(2, 10))
+        # SINGLE TEST CALL SECTION
+        single_box = QFrame()
+        single_box.setObjectName("SubCard")
+        single_layout = QVBoxLayout(single_box)
+        single_layout.setContentsMargins(12, 10, 12, 10)
+        single_layout.setSpacing(6)
 
-        else:
-            # Fallback Tkinter implementation
-            self.root.columnconfigure(0, weight=1)
-            self.root.rowconfigure(0, weight=1)
-            frame = ttk.Frame(self.root, padding=10)
-            frame.pack(fill="both", expand=True)
+        single_lbl = QLabel("Single Test Call")
+        single_lbl.setStyleSheet("font-weight: 700; font-size: 13px; color: #f8fafc;")
+        single_layout.addWidget(single_lbl)
 
-            self.tool_status = ttk.Label(frame, text="Bootstrapping ADB & scrcpy…")
-            self.tool_status.pack(anchor="w", pady=2)
-            self.guard_badge = ttk.Label(frame, text="Incoming Calls: ALLOWED")
-            self.guard_badge.pack(anchor="w", pady=2)
-            self.device_status = ttk.Label(frame, text="0 device(s) connected")
-            self.device_status.pack(anchor="w", pady=2)
+        call_row = QHBoxLayout()
+        call_row.setSpacing(8)
+        self.test_number_edit = QLineEdit()
+        self.test_number_edit.setPlaceholderText("Enter number (e.g. 9820806052)")
+        call_row.addWidget(self.test_number_edit, stretch=1)
 
-            self.device_var = tk.StringVar()
-            self.device_combo = ttk.Combobox(frame, textvariable=self.device_var, state="readonly")
-            self.device_combo.pack(fill="x", pady=4)
-            self.device_combo.bind("<<ComboboxSelected>>", lambda e: self.select_device())
+        self.single_call_btn = QPushButton("TEST CALL")
+        self.single_call_btn.setMinimumSize(120, 36)
+        self.single_call_btn.clicked.connect(self.test_single_call)
+        call_row.addWidget(self.single_call_btn)
+        single_layout.addLayout(call_row)
+        right_col.addWidget(single_box)
 
-            self.info = ttk.Label(frame, text="No device selected")
-            self.info.pack(anchor="w", pady=2)
-            self.state_badge = ttk.Label(frame, text="Call state: IDLE")
-            self.state_badge.pack(anchor="w", pady=2)
+        # BULK CALL RUNNER SECTION
+        bulk_box = QFrame()
+        bulk_box.setObjectName("SubCard")
+        bulk_layout = QVBoxLayout(bulk_box)
+        bulk_layout.setContentsMargins(12, 10, 12, 12)
+        bulk_layout.setSpacing(8)
 
-            row = ttk.Frame(frame)
-            row.pack(fill="x", pady=4)
-            self.screen_btn = ttk.Button(row, text="Open Live Screen", command=self.open_screen)
-            self.screen_btn.pack(side="left", padx=2)
-            self.reject_btn = ttk.Button(row, text="Manual Reject", command=self.reject_call)
-            self.reject_btn.pack(side="left", padx=2)
-            ttk.Button(row, text="Refresh", command=self.refresh).pack(side="left", padx=2)
-            ttk.Button(row, text="Prompt Re-Auth", command=self.reconnect_action).pack(side="left", padx=2)
+        bulk_lbl = QLabel("Bulk Call Runner")
+        bulk_lbl.setStyleSheet("font-weight: 700; font-size: 13px; color: #f8fafc;")
+        bulk_layout.addWidget(bulk_lbl)
 
-            self.dial_var = tk.StringVar(value=str(CONFIG["dial_timeout_seconds"]))
-            self.call_dur_var = tk.StringVar(value=str(CONFIG["call_duration_seconds"]))
-            self.post_var = tk.StringVar(value=str(CONFIG["post_call_delay_seconds"]))
-            self.idle_var = tk.StringVar(value=str(CONFIG["wait_for_idle_seconds"]))
-            self.call_vol_var = tk.StringVar(value=str(CONFIG["call_volume_percent"]))
-            self.media_vol_var = tk.StringVar(value=str(CONFIG["media_volume_percent"]))
-            self.country_code_var = tk.StringVar(value=str(CONFIG.get("country_code", "91")))
-            self.speaker_var = tk.BooleanVar(value=bool(CONFIG["speaker_on"]))
+        self.bulk_status_label = QLabel("Ready. Import or paste numbers to begin.")
+        self.bulk_status_label.setWordWrap(True)
+        self.bulk_status_label.setStyleSheet("font-size: 12px; font-weight: 700; color: #38bdf8;")
+        bulk_layout.addWidget(self.bulk_status_label)
 
-            self.test_number_var = tk.StringVar()
-            ttk.Entry(frame, textvariable=self.test_number_var).pack(fill="x", pady=2)
-            self.single_call_btn = ttk.Button(frame, text="TEST CALL", command=self.test_single_call)
-            self.single_call_btn.pack(anchor="w", pady=2)
+        self.bulk_progress = QProgressBar()
+        self.bulk_progress.setRange(0, 1000)
+        self.bulk_progress.setValue(0)
+        self.bulk_progress.setTextVisible(False)
+        bulk_layout.addWidget(self.bulk_progress)
 
-            self.bulk_status_label = ttk.Label(frame, text="Ready")
-            self.bulk_status_label.pack(anchor="w", pady=2)
-            self.bulk_progress = ttk.Progressbar(frame)
-            self.bulk_progress.pack(fill="x", pady=2)
+        bulk_actions = QHBoxLayout()
+        bulk_actions.setSpacing(8)
+        self.start_bulk_btn = QPushButton("START BULK CALLS")
+        self.start_bulk_btn.setObjectName("SuccessBtn")
+        self.start_bulk_btn.setMinimumHeight(38)
+        self.start_bulk_btn.clicked.connect(self.start_bulk_calls)
+        bulk_actions.addWidget(self.start_bulk_btn, stretch=1)
 
-            brow = ttk.Frame(frame)
-            brow.pack(fill="x", pady=4)
-            self.start_bulk_btn = ttk.Button(brow, text="START BULK CALLS", command=self.start_bulk_calls)
-            self.start_bulk_btn.pack(side="left", padx=2)
-            self.pause_bulk_btn = ttk.Button(brow, text="Pause", command=self.toggle_pause_bulk, state="disabled")
-            self.pause_bulk_btn.pack(side="left", padx=2)
-            self.stop_btn = ttk.Button(brow, text="STOP ALL", command=self.stop_all, state="disabled")
-            self.stop_btn.pack(side="left", padx=2)
+        self.pause_bulk_btn = QPushButton("Pause")
+        self.pause_bulk_btn.setObjectName("SecondaryBtn")
+        self.pause_bulk_btn.setMinimumSize(85, 38)
+        self.pause_bulk_btn.setEnabled(False)
+        self.pause_bulk_btn.clicked.connect(self.toggle_pause_bulk)
+        bulk_actions.addWidget(self.pause_bulk_btn)
 
-            self.num_label = ttk.Label(frame, text="0 unique numbers")
-            self.num_label.pack(anchor="w", pady=2)
-            self.number_box = tk.Text(frame, height=6)
-            self.number_box.pack(fill="x", pady=2)
+        self.stop_btn = QPushButton("STOP ALL")
+        self.stop_btn.setObjectName("DangerBtn")
+        self.stop_btn.setMinimumSize(105, 38)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_all)
+        bulk_actions.addWidget(self.stop_btn)
+        bulk_layout.addLayout(bulk_actions)
+        right_col.addWidget(bulk_box)
 
-            self.logbox = tk.Text(frame, height=10)
-            self.logbox.pack(fill="both", expand=True, pady=4)
+        shortcuts_lbl = QLabel("Shortcuts: F5 = Refresh Devices | Ctrl+O = Import | Esc = Stop All")
+        shortcuts_lbl.setObjectName("MutedLabel")
+        right_col.addWidget(shortcuts_lbl)
+        right_col.addStretch(1)
 
-    def putlog(self, text):
+        main_row.addWidget(right_frame, stretch=6)
+        root_layout.addLayout(main_row, stretch=1)
+
+        # LOGS PANEL AT BOTTOM
+        logs_frame = QFrame()
+        logs_frame.setObjectName("Card")
+        logs_layout = QVBoxLayout(logs_frame)
+        logs_layout.setContentsMargins(12, 8, 12, 10)
+        logs_layout.setSpacing(6)
+
+        log_header = QHBoxLayout()
+        log_title = QLabel("ACTIVITY LOG")
+        log_title.setObjectName("SectionTitle")
+        log_header.addWidget(log_title)
+        log_header.addStretch(1)
+
+        ops_log_btn = QPushButton("Open Operations Log")
+        ops_log_btn.setMinimumHeight(26)
+        ops_log_btn.clicked.connect(lambda: self.open_log_file(OPERATIONS_LOG_FILE))
+        log_header.addWidget(ops_log_btn)
+
+        err_log_btn = QPushButton("Open Error Log")
+        err_log_btn.setObjectName("DangerBtn")
+        err_log_btn.setMinimumHeight(26)
+        err_log_btn.clicked.connect(lambda: self.open_log_file(ERROR_LOG_FILE))
+        log_header.addWidget(err_log_btn)
+
+        dir_log_btn = QPushButton("Open Logs Folder")
+        dir_log_btn.setObjectName("SecondaryBtn")
+        dir_log_btn.setMinimumHeight(26)
+        dir_log_btn.clicked.connect(self._open_logs_folder)
+        log_header.addWidget(dir_log_btn)
+
+        clr_log_btn = QPushButton("Clear Box")
+        clr_log_btn.setObjectName("SecondaryBtn")
+        clr_log_btn.setMinimumHeight(26)
+        clr_log_btn.clicked.connect(self.clear_log)
+        log_header.addWidget(clr_log_btn)
+        logs_layout.addLayout(log_header)
+
+        self.logbox = QPlainTextEdit()
+        self.logbox.setReadOnly(True)
+        self.logbox.setFont(QFont("Consolas", 10))
+        self.logbox.setMinimumHeight(130)
+        self.logbox.setMaximumHeight(180)
+        self.logbox.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.logbox.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.logbox.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        logs_layout.addWidget(self.logbox)
+
+        root_layout.addWidget(logs_frame)
+
+    def _open_logs_folder(self):
+        try:
+            os.startfile(str(LOG_DIR))
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Log Error", f"Could not open logs folder: {exc}")
+
+    def putlog(self, text: str):
         LOGGER.info(text)
-        self.q.put(("log", text))
+        self.log_signal.emit(text)
 
     def clear_log(self):
-        self.logbox.delete("1.0", "end")
+        self.logbox.clear()
 
-    def open_log_file(self, path):
+    def open_log_file(self, path: Path):
         try:
             if not path.exists():
                 path.write_text("", encoding="utf-8")
             os.startfile(str(path))
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("Log Error", f"Could not open {path.name}: {exc}")
+            QMessageBox.critical(self, "Log Error", f"Could not open {path.name}: {exc}")
+
+    def start_bootstrap(self):
+        self.run_in_worker(self.bootstrap_worker)
 
     def bootstrap_worker(self):
-        self.q.put(("status", "Checking ADB & scrcpy…"))
-        a, s = bootstrap_tools(lambda msg: self.q.put(("status", msg)))
-        self.q.put(("tools", (a, s)))
-        self.refresh()
+        self.status_signal.emit("Checking ADB & scrcpy…")
+        a, s = bootstrap_tools(lambda msg: self.status_signal.emit(msg))
+        self.tools_signal.emit(a, s)
+        self._refresh()
 
     def refresh(self):
-        threading.Thread(target=self._refresh, daemon=True).start()
+        self.run_in_worker(self._refresh)
 
     def _refresh(self):
         ds = adb_devices()
-        self.q.put(("devices", ds))
+        self.devices_signal.emit(ds)
 
     def reconnect_action(self):
         self.putlog("Triggering ADB reconnect to prompt device authorization...")
-        threading.Thread(target=self._reconnect_worker, daemon=True).start()
+        self.run_in_worker(self._reconnect_worker)
 
     def _reconnect_worker(self):
         reconnect_device(self.serial)
@@ -1280,7 +1606,7 @@ class App:
         self._refresh()
 
     def select_device(self):
-        v = self.device_var.get().strip()
+        v = self.device_combo.currentText().strip()
         if not v:
             self.serial = None
             self.device_auth_state = "none"
@@ -1293,122 +1619,33 @@ class App:
         self.update_auth_banner()
 
         if self.serial and self.device_auth_state != "unauthorized":
-            threading.Thread(target=self._fetch_info, daemon=True).start()
+            self.run_in_worker(self._fetch_info)
         elif self.device_auth_state == "unauthorized":
-            self.info.configure(text=f"Device {self.serial} is UNAUTHORIZED.\nPlease check phone screen and accept USB Debugging.")
+            self.info.setText(
+                f"Device {self.serial} is UNAUTHORIZED.\nPlease check phone screen and accept USB Debugging."
+            )
 
     def update_auth_banner(self):
-        if CTK and hasattr(self, "warn_banner"):
-            if self.device_auth_state == "unauthorized":
-                self.warn_banner.grid(row=0, column=0, sticky="ew", padx=14, pady=(0, 6))
-            else:
-                self.warn_banner.grid_forget()
+        self.warn_banner.setVisible(self.device_auth_state == "unauthorized")
 
     def _fetch_info(self):
         if self.serial:
-            self.q.put(("info", get_device_info(self.serial)))
+            self.info_signal.emit(get_device_info(self.serial))
 
     def prompt_divert_number(self, title="Call Divert") -> str | None:
         """
         Shows a dialog asking for the divert-to phone number.
         Returns the normalized number (e.g. '+919820806052'), or None if cancelled.
-        The '+' is stripped by _mmi_safe_number() when the MMI code is actually built.
         """
-        dialog = tk.Toplevel(self.root)
-        dialog.title(title)
-        dialog.geometry("440x200")
-        dialog.resizable(False, False)
-        dialog.grab_set()
-        dialog.transient(self.root)
-        dialog.focus_force()
-
-        # Use a neutral dark bg that works whether CTK is active or not
-        bg = "#1e2433" if CTK else "SystemButtonFace"
-        fg = "white" if CTK else "SystemWindowText"
-        dialog.configure(bg=bg)
-
-        tk.Label(
-            dialog,
-            text="Enter the number to forward ALL incoming calls to:",
-            font=("Segoe UI", 11, "bold"),
-            bg=bg, fg=fg, justify="center",
-        ).pack(pady=(20, 2))
-
-        tk.Label(
-            dialog,
-            text="Carrier sets *21*<number># divert — no incoming ring on device.",
-            font=("Segoe UI", 9),
-            bg=bg, fg="#94a3b8" if CTK else fg, justify="center",
-        ).pack(pady=(0, 8))
-
-        # Pre-fill last used number (show it without the '+' for clarity)
-        last = CONFIG.get("last_divert_number", "")
-        entry_var = tk.StringVar(value=last)
-        entry = tk.Entry(
-            dialog, textvariable=entry_var,
-            font=("Segoe UI", 14), width=22, justify="center",
-            bg="#2d3748" if CTK else "white",
-            fg="white" if CTK else "black",
-            insertbackground="white" if CTK else "black",
-            relief="flat", bd=4,
-        )
-        entry.pack(pady=4, ipady=4)
-        entry.focus_set()
-        entry.icursor("end")
-
-        result = {"value": None}
-
-        def on_ok(event=None):
-            val = entry_var.get().strip()
-            n = normalize_number(val)
-            if not n or n.startswith(("*", "#")):
-                messagebox.showerror(
-                    "Invalid Number",
-                    f"Please enter a valid phone number (digits only, e.g. 9820806052).\nReceived: {val!r}",
-                    parent=dialog,
-                )
-                return
-            result["value"] = n
-            dialog.destroy()
-
-        def on_skip(event=None):
-            result["value"] = ""
-            dialog.destroy()
-
-        def on_cancel(event=None):
-            dialog.destroy()
-
-        btn_row = tk.Frame(dialog, bg=bg)
-        btn_row.pack(pady=10)
-        tk.Button(
-            btn_row, text="  Set Divert & Start  ", command=on_ok,
-            font=("Segoe UI", 11, "bold"),
-            bg="#1f7a42", fg="white", activebackground="#186134", activeforeground="white",
-            relief="flat", padx=10, pady=5,
-        ).pack(side="left", padx=5)
-        tk.Button(
-            btn_row, text="  Skip Divert (Direct)  ", command=on_skip,
-            font=("Segoe UI", 11),
-            bg="#334155", fg="white", activebackground="#1e293b", activeforeground="white",
-            relief="flat", padx=8, pady=5,
-        ).pack(side="left", padx=5)
-        tk.Button(
-            btn_row, text="  Cancel  ", command=on_cancel,
-            font=("Segoe UI", 11),
-            bg="#4b5563" if CTK else "SystemButtonFace",
-            fg="white" if CTK else "SystemWindowText",
-            relief="flat", padx=10, pady=5,
-        ).pack(side="left", padx=5)
-
-        dialog.bind("<Return>", on_ok)
-        dialog.bind("<Escape>", on_cancel)
-        self.root.wait_window(dialog)
-        return result["value"]
+        dlg = DivertNumberDialog(self, title=title)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return dlg.result_value
+        return None
 
     def prompt_divert_calls(self):
         """Manually set call divert via the Manual Divert (*21*) button."""
         if not self.serial:
-            messagebox.showerror("Device", "Select an ADB device first.")
+            QMessageBox.critical(self, "Device", "Select an ADB device first.")
             return
         num = self.prompt_divert_number("Manual Call Divert")
         if num:
@@ -1416,96 +1653,83 @@ class App:
             mmi = f"*21*{safe_num}#"
             self.putlog(f"Setting carrier unconditional call divert: {mmi}")
             serial = self.serial
-            threading.Thread(
-                target=lambda: _dial_mmi_and_dismiss(serial, mmi, wait_s=3.5),
-                daemon=True,
-            ).start()
-            # Save last used number
+            self.run_in_worker(lambda: _dial_mmi_and_dismiss(serial, mmi, wait_s=3.5))
             CONFIG["last_divert_number"] = num
             CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2), encoding="utf-8")
 
     def cancel_divert_calls(self):
         if not self.serial:
-            messagebox.showerror("Device", "Select an ADB device first.")
+            QMessageBox.critical(self, "Device", "Select an ADB device first.")
             return
         self.putlog("Cancelling all carrier call diverts (##21#)...")
         serial = self.serial
-        threading.Thread(
-            target=lambda: _dial_mmi_and_dismiss(serial, "##21#", wait_s=3.0),
-            daemon=True,
-        ).start()
+        self.run_in_worker(lambda: _dial_mmi_and_dismiss(serial, "##21#", wait_s=3.0))
 
     def import_file(self):
-        fp = filedialog.askopenfilename(
-            title="Import numbers",
-            filetypes=[
-                ("Supported files", "*.txt;*.csv;*.vcf"),
-                ("Text files (*.txt)", "*.txt"),
-                ("CSV files (*.csv)", "*.csv"),
-                ("VCard files (*.vcf)", "*.vcf"),
-            ]
+        fp, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import numbers",
+            "",
+            "Supported files (*.txt *.csv *.vcf);;Text files (*.txt);;CSV files (*.csv);;VCard files (*.vcf)",
         )
         if not fp:
             return
         try:
             self.numbers = import_numbers(fp)
-            self.num_label.configure(text=f"{len(self.numbers)} unique numbers")
-            self.number_box.delete("1.0", "end")
-            self.number_box.insert("1.0", "\n".join(self.numbers))
+            self.num_label.setText(f"{len(self.numbers)} unique numbers")
+            self.number_box.setPlainText("\n".join(self.numbers))
             self.putlog(f"Imported {len(self.numbers)} numbers from {Path(fp).name}")
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("Import error", str(exc))
+            QMessageBox.critical(self, "Import error", str(exc))
 
     def sync_numbers_from_box(self):
-        text = self.number_box.get("1.0", "end").strip()
+        text = self.number_box.toPlainText().strip()
         self.numbers = parse_numbers_from_text(text)
-        self.num_label.configure(text=f"{len(self.numbers)} unique numbers")
-        # Reformat neatly
-        self.number_box.delete("1.0", "end")
-        self.number_box.insert("1.0", "\n".join(self.numbers))
+        self.num_label.setText(f"{len(self.numbers)} unique numbers")
+        self.number_box.setPlainText("\n".join(self.numbers))
         self.putlog(f"Queue updated: {len(self.numbers)} valid numbers parsed from box.")
 
     def clear_numbers(self):
         self.numbers = []
-        self.num_label.configure(text="0 unique numbers")
-        self.number_box.delete("1.0", "end")
+        self.num_label.setText("0 unique numbers")
+        self.number_box.clear()
         self.putlog("Numbers queue cleared.")
 
     def persist_call_config(self):
         try:
-            dial_s = max(1.0, float(self.dial_var.get()))
+            dial_s = max(1.0, float(self.dial_edit.text()))
             cfg = {
                 "dial_timeout_seconds": dial_s,
-                "call_duration_seconds": max(0.5, float(self.call_dur_var.get())),
-                "post_call_delay_seconds": max(0.0, float(self.post_var.get())),
-                "wait_for_idle_seconds": max(1.0, float(self.idle_var.get())),
-                "country_code": self.country_code_var.get().strip().lstrip("+") or "91",
-                "speaker_on": bool(self.speaker_var.get()),
-                "call_volume_percent": max(0, min(100, int(float(self.call_vol_var.get())))),
-                "media_volume_percent": max(0, min(100, int(float(self.media_vol_var.get())))),
+                "call_duration_seconds": max(0.5, float(self.call_dur_edit.text())),
+                "post_call_delay_seconds": max(0.0, float(self.post_edit.text())),
+                "wait_for_idle_seconds": max(1.0, float(self.idle_edit.text())),
+                "country_code": self.country_code_edit.text().strip().lstrip("+") or "91",
+                "speaker_on": bool(self.speaker_checkbox.isChecked()),
+                "call_volume_percent": max(0, min(100, int(float(self.call_vol_edit.text())))),
+                "media_volume_percent": max(0, min(100, int(self._media_volume_percent))),
             }
             CONFIG.update(cfg)
             CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2), encoding="utf-8")
             return True
         except (ValueError, TypeError, OSError):
-            messagebox.showerror("Settings", "Please enter valid numeric settings.")
+            QMessageBox.critical(self, "Settings", "Please enter valid numeric settings.")
             return False
 
     def open_screen(self):
         if not self.serial:
-            messagebox.showerror("Device", "Select an ADB device first.")
+            QMessageBox.critical(self, "Device", "Select an ADB device first.")
             return
         if self.device_auth_state == "unauthorized":
-            messagebox.showwarning("Device Unauthorized", "Authorize USB debugging on your phone first.")
+            QMessageBox.warning(self, "Device Unauthorized", "Authorize USB debugging on your phone first.")
             return
         ok, msg = launch_scrcpy(self.serial)
         self.putlog(msg if ok else f"scrcpy ERROR: {msg}")
         if not ok:
-            messagebox.showerror("scrcpy", msg)
+            QMessageBox.critical(self, "scrcpy", msg)
 
     def reject_call(self):
         if not self.serial:
-            messagebox.showerror("Device", "Select a device first.")
+            QMessageBox.critical(self, "Device", "Select a device first.")
             return
         ok, msg = reject_current_call(self.serial)
         self.putlog(f"Reject command: {'OK' if ok else 'FAILED'} | {msg}")
@@ -1518,16 +1742,14 @@ class App:
                 return False
             _rc, out, _ = adb_cmd("shell", "dumpsys", "telephony.registry", serial=self.serial, timeout=3)
             state = parse_call_state_text(out)
-            self.q.put(("state", state))
+            self.state_signal.emit(state)
             if state == "IDLE":
                 return True
 
-            # If an incoming call is ringing while waiting for idle, reject it immediately
             if state == "RINGING" and CONFIG.get("auto_reject_incoming_calls", True):
                 self.putlog("🛡️ Incoming call ringing while waiting for idle — auto-rejecting to preserve queue...")
                 reject_current_call(self.serial)
 
-            # Halfway through timeout and not idle: trigger active recovery
             if auto_recover and not tried_recovery and (time.monotonic() > end - (timeout / 2.0)):
                 tried_recovery = True
                 self.putlog(f"Modem busy ({state}) while waiting for idle — attempting auto-recovery...")
@@ -1548,7 +1770,6 @@ class App:
         call_start = time.monotonic()
 
         try:
-            # 1. Wait for device to be IDLE before dialing
             if not self.wait_for_idle(CONFIG.get("wait_for_idle_seconds", 2.0)):
                 self.putlog("Radio modem not IDLE — performing aggressive cleanup before dialing...")
                 reject_current_call(self.serial)
@@ -1557,14 +1778,12 @@ class App:
                 if not self.wait_for_idle(3.0, auto_recover=False):
                     raise RuntimeError("Device radio modem did not clear to IDLE after auto-recovery")
 
-            # 2. Apply requested audio settings
             if CONFIG.get("speaker_on", True):
                 ok, msg = set_speaker(self.serial, True)
                 self.putlog(f"Speakerphone: {'OK' if ok else 'BEST-EFFORT'} | {msg}")
 
             set_volume(self.serial, 0, CONFIG.get("call_volume_percent", 80))
 
-            # 3. Start call intent
             self.putlog(f"[{call_idx}/{total_calls}] Dialing → {number}")
             ok, msg = start_call(self.serial, number)
             if not ok:
@@ -1579,9 +1798,8 @@ class App:
             while time.monotonic() < dialing_deadline and not self.stop_test.is_set():
                 _rc, out, _ = adb_cmd("shell", "dumpsys", "telephony.registry", serial=self.serial, timeout=3)
                 state = parse_call_state_text(out)
-                self.q.put(("state", state))
+                self.state_signal.emit(state)
 
-                # Handle incoming call interrupt during dialing
                 if state == "RINGING" and CONFIG.get("auto_reject_incoming_calls", True):
                     self.putlog(f"🛡️ Incoming call ringing during dialing of {number} — auto-rejecting incoming call...")
                     reject_current_call(self.serial)
@@ -1620,9 +1838,8 @@ class App:
                     hold_end = time.monotonic() + CONFIG["call_duration_seconds"]
                     while time.monotonic() < hold_end and not self.stop_test.is_set():
                         st = get_call_state(self.serial)
-                        self.q.put(("state", st))
+                        self.state_signal.emit(st)
                         if st == "IDLE":
-                            # Remote party hung up
                             break
                         time.sleep(0.2)
 
@@ -1633,22 +1850,21 @@ class App:
             elapsed = round(time.monotonic() - call_start, 2)
             result = CallTestResult(
                 datetime.now().isoformat(timespec="seconds"),
-                self.serial, number,
+                self.serial,
+                number,
                 CONFIG["dial_timeout_seconds"],
                 CONFIG["call_duration_seconds"],
                 CONFIG["post_call_delay_seconds"],
                 bool(CONFIG["speaker_on"]),
                 int(CONFIG["call_volume_percent"]),
                 status,
-                f"{message}; elapsed={elapsed}s"
+                f"{message}; elapsed={elapsed}s",
             )
             write_result(result)
             self.putlog(f"RESULT [{call_idx}/{total_calls}]: {status} | {number} | {message} ({elapsed}s)")
 
-            # Wait for IDLE before proceeding
             self.wait_for_idle(CONFIG["wait_for_idle_seconds"])
 
-            # Post-call delay
             if CONFIG["post_call_delay_seconds"] > 0 and not self.stop_test.is_set():
                 self.putlog(f"Post-call cooldown: {CONFIG['post_call_delay_seconds']}s")
                 end_cd = time.monotonic() + CONFIG["post_call_delay_seconds"]
@@ -1657,7 +1873,7 @@ class App:
 
             return status, message, elapsed
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             LOGGER.exception("Call cycle failed on %s", number)
             self.putlog(f"CALL ERROR on {number}: {exc}")
             reject_current_call(self.serial)
@@ -1665,115 +1881,116 @@ class App:
         finally:
             self.current_call_active = False
 
+    def _is_call_running(self) -> bool:
+        return bool(
+            (self.test_worker and self.test_worker.isRunning())
+            or (self.bulk_worker and self.bulk_worker.isRunning())
+        )
+
     def test_single_call(self):
-        if (self.test_thread and self.test_thread.is_alive()) or (self.bulk_thread and self.bulk_thread.is_alive()):
+        if self._is_call_running():
             return
 
         if not self.serial:
-            messagebox.showerror("Device", "Select an ADB device first.")
+            QMessageBox.critical(self, "Device", "Select an ADB device first.")
             return
 
         if self.device_auth_state == "unauthorized":
-            messagebox.showwarning("Device Unauthorized", "Authorize USB debugging on your phone first.")
+            QMessageBox.warning(self, "Device Unauthorized", "Authorize USB debugging on your phone first.")
             return
 
-        raw_num = self.test_number_var.get().strip()
+        raw_num = self.test_number_edit.text().strip()
         n = normalize_number(raw_num)
         if not n:
-            messagebox.showerror("Invalid Number", f"Please enter a valid phone number.\nReceived: {raw_num}")
+            QMessageBox.critical(self, "Invalid Number", f"Please enter a valid phone number.\nReceived: {raw_num}")
             return
 
         if not self.persist_call_config():
             return
 
-        # Ask for call divert number before starting
         divert_num = self.prompt_divert_number("Set Call Divert Before Single Call")
         if divert_num is None:
-            return  # User cancelled
+            return
 
         self.stop_test.clear()
-        self.single_call_btn.configure(state="disabled")
-        self.start_bulk_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
+        self.single_call_btn.setEnabled(False)
+        self.start_bulk_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
 
         if divert_num:
-            # Save last used divert number
             CONFIG["last_divert_number"] = divert_num
             CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2), encoding="utf-8")
-            # Activate carrier call divert, wait for it before starting
             self.call_guard.start(divert_num)
         else:
             self.putlog("Call divert skipped — placing direct single call.")
 
         def worker():
             if divert_num:
-                # Wait for divert MMI to complete (max 10s) before placing the call
                 self.call_guard.wait_ready(timeout=10.0)
             try:
                 self.execute_call_cycle(n, 1, 1)
             finally:
                 if divert_num:
                     self.call_guard.stop()
-                self.q.put(("single_done", None))
+                self.single_done_signal.emit()
 
-        self.test_thread = threading.Thread(target=worker, daemon=True)
-        self.test_thread.start()
+        self.test_worker = self.run_in_worker(worker)
 
     def start_bulk_calls(self):
-        if (self.test_thread and self.test_thread.is_alive()) or (self.bulk_thread and self.bulk_thread.is_alive()):
+        if self._is_call_running():
             return
 
         if not self.serial:
-            messagebox.showerror("Device", "Select an ADB device first.")
+            QMessageBox.critical(self, "Device", "Select an ADB device first.")
             return
 
         if self.device_auth_state == "unauthorized":
-            messagebox.showwarning("Device Unauthorized", "Authorize USB debugging on your phone first.")
+            QMessageBox.warning(self, "Device Unauthorized", "Authorize USB debugging on your phone first.")
             return
 
-        # Sync from textbox and deduplicate
         self.sync_numbers_from_box()
 
         if not self.numbers:
-            messagebox.showwarning("Empty Queue", "No numbers to call. Please import a file or paste numbers in the box.")
+            QMessageBox.warning(
+                self, "Empty Queue", "No numbers to call. Please import a file or paste numbers in the box."
+            )
             return
 
         if not self.persist_call_config():
             return
 
-        # Ask for call divert number before starting
         divert_num = self.prompt_divert_number("Set Call Divert Before Bulk Calls")
         if divert_num is None:
-            return  # User cancelled
+            return
 
         self.stop_test.clear()
         self.bulk_paused.clear()
 
-        self.single_call_btn.configure(state="disabled")
-        self.start_bulk_btn.configure(state="disabled")
-        self.pause_bulk_btn.configure(state="normal", text="Pause")
-        self.stop_btn.configure(state="normal")
+        self.single_call_btn.setEnabled(False)
+        self.start_bulk_btn.setEnabled(False)
+        self.pause_bulk_btn.setEnabled(True)
+        self.pause_bulk_btn.setText("Pause")
+        self.stop_btn.setEnabled(True)
 
         if divert_num:
-            # Save last used divert number
             CONFIG["last_divert_number"] = divert_num
             CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2), encoding="utf-8")
-            # Activate carrier-level call divert for entire bulk run
             self.call_guard.start(divert_num)
         else:
             self.putlog("Call divert skipped — placing direct bulk calls.")
 
+        numbers_snapshot = list(self.numbers)
+
         def bulk_worker():
-            total = len(self.numbers)
+            total = len(numbers_snapshot)
             completed_count = 0
             self.putlog(f"=== STARTING BULK CALLS: {total} Numbers (duplicates removed) ===")
 
             if divert_num:
-                # Wait for divert MMI to complete before first call (max 10s)
                 self.call_guard.wait_ready(timeout=10.0)
 
             try:
-                for idx, num in enumerate(self.numbers, 1):
+                for idx, num in enumerate(numbers_snapshot, 1):
                     if self.stop_test.is_set():
                         self.putlog("Bulk run interrupted by user STOP.")
                         break
@@ -1784,149 +2001,133 @@ class App:
                     if self.stop_test.is_set():
                         break
 
-                    self.q.put(("bulk_progress", (idx, total, num, "CALLING")))
+                    self.bulk_progress_signal.emit(idx, total, num, "CALLING")
                     status, _msg, _el = self.execute_call_cycle(num, idx, total)
-                    self.q.put(("bulk_progress", (idx, total, num, status)))
+                    self.bulk_progress_signal.emit(idx, total, num, status)
 
                     if status == "COMPLETED":
                         completed_count += 1
             finally:
                 if divert_num:
-                    # Cancel all call diverts immediately on completion or stop
                     self.call_guard.stop()
 
             self.putlog(f"=== BULK CALLS FINISHED: {completed_count}/{total} completed ===")
-            self.q.put(("bulk_done", None))
+            self.bulk_done_signal.emit()
 
-        self.bulk_thread = threading.Thread(target=bulk_worker, daemon=True)
-        self.bulk_thread.start()
+        self.bulk_worker = self.run_in_worker(bulk_worker)
 
     def toggle_pause_bulk(self):
-        if not self.bulk_thread or not self.bulk_thread.is_alive():
+        if not self.bulk_worker or not self.bulk_worker.isRunning():
             return
         if self.bulk_paused.is_set():
             self.bulk_paused.clear()
-            self.pause_bulk_btn.configure(text="Pause")
+            self.pause_bulk_btn.setText("Pause")
             self.putlog("Bulk calls RESUMED.")
         else:
             self.bulk_paused.set()
-            self.pause_bulk_btn.configure(text="Resume")
+            self.pause_bulk_btn.setText("Resume")
             self.putlog("Bulk calls PAUSED. (Current call will finish, then wait)")
 
     def stop_all(self):
         self.stop_test.set()
         self.bulk_paused.clear()
-        # Reject any active outgoing call immediately (fast, keyevent only)
         if self.serial:
             send_key(self.serial, "KEYCODE_ENDCALL")
             adb_cmd("shell", "cmd", "telecom", "cleanup-stuck-calls", serial=self.serial, timeout=2)
-        # Cancel call divert in background if active
         if self.call_guard.active:
-            threading.Thread(target=self.call_guard.stop, daemon=True).start()
+            self.run_in_worker(self.call_guard.stop)
         self.putlog("STOP requested — ending active call and cancelling any active divert.")
 
-    def process_queue(self):
-        try:
-            while True:
-                kind, payload = self.q.get_nowait()
+    def _on_status(self, payload: str):
+        self.tool_status.setText(payload)
 
-                if kind == "status":
-                    self.tool_status.configure(text=payload)
+    def _on_tools(self, adb_ok: bool, scrcpy_ok: bool):
+        self.tool_status.setText(
+            f"ADB: {'READY' if adb_ok else 'FAILED'}   |   scrcpy: {'READY' if scrcpy_ok else 'FAILED'}"
+        )
+        self.putlog(f"Tool check → ADB={adb_ok}, scrcpy={scrcpy_ok}")
 
-                elif kind == "tools":
-                    a, s = payload
-                    self.tool_status.configure(
-                        text=f"ADB: {'READY' if a else 'FAILED'}   |   scrcpy: {'READY' if s else 'FAILED'}"
-                    )
-                    self.putlog(f"Tool check → ADB={a}, scrcpy={s}")
+    def _on_devices(self, payload: list):
+        vals = [f"{s} | {st}" for s, st in payload]
+        self.device_status.setText(f"{len(vals)} device(s) connected")
 
-                elif kind == "devices":
-                    vals = [f"{s} | {st}" for s, st in payload]
-                    self.device_status.configure(text=f"{len(vals)} device(s) connected")
-                    self.device_combo.configure(values=vals)
+        current = self.device_combo.currentText().strip()
+        self.device_combo.blockSignals(True)
+        self.device_combo.clear()
+        self.device_combo.addItems(vals)
 
-                    current = self.device_var.get().strip()
-                    matching = [v for v in vals if current and current.split(" | ")[0] in v]
+        matching = [i for i, v in enumerate(vals) if current and current.split(" | ")[0] in v]
+        if matching:
+            self.device_combo.setCurrentIndex(matching[0])
+        elif vals:
+            self.device_combo.setCurrentIndex(0)
+        self.device_combo.blockSignals(False)
 
-                    if matching:
-                        self.device_combo.set(matching[0])
-                        self.select_device()
-                    elif vals:
-                        self.device_combo.set(vals[0])
-                        self.select_device()
-                    else:
-                        self.device_var.set("")
-                        self.select_device()
+        self.select_device()
+        self.putlog(f"Device scan found {len(vals)} device(s)")
 
-                    self.putlog(f"Device scan found {len(vals)} device(s)")
+    def _on_info(self, payload: str):
+        self.info.setText(payload)
 
-                elif kind == "info":
-                    self.info.configure(text=payload)
+    def _on_state(self, state: str):
+        color = "#4ade80" if state == "IDLE" else ("#f59e0b" if state in ("DIALING", "ALERTING") else "#38bdf8")
+        self.state_badge.setText(f"Call state: {state}")
+        self.state_badge.setStyleSheet(f"font-weight: 700; font-size: 12px; color: {color};")
 
-                elif kind == "state":
-                    state = str(payload)
-                    color = "#4ade80" if state == "IDLE" else ("#f59e0b" if state in ("DIALING", "ALERTING") else "#38bdf8")
-                    with contextlib.suppress(Exception):
-                        self.state_badge.configure(text=f"Call state: {state}", text_color=color)
+    def _on_guard_state(self, is_active: bool):
+        divert_num = CONFIG.get("last_divert_number", "")
+        if is_active:
+            self.guard_badge.setText(f"Call Divert: 📲 ACTIVE → {divert_num}")
+            self.guard_badge.setStyleSheet("font-size: 12px; font-weight: 700; color: #f59e0b;")
+        else:
+            self.guard_badge.setText("Call Divert: ✅ OFF (Normal)")
+            self.guard_badge.setStyleSheet("font-size: 12px; font-weight: 700; color: #4ade80;")
 
-                elif kind == "guard_state":
-                    is_active = bool(payload)
-                    divert_num = CONFIG.get("last_divert_number", "")
-                    if is_active:
-                        self.guard_badge.configure(
-                            text=f"Call Divert: 📲 ACTIVE → {divert_num}",
-                            text_color="#f59e0b"
-                        )
-                    else:
-                        self.guard_badge.configure(
-                            text="Call Divert: ✅ OFF (Normal)",
-                            text_color="#4ade80"
-                        )
+    def _on_log(self, payload: str):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.logbox.appendPlainText(f"[{stamp}] {payload}")
+        cursor = self.logbox.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.logbox.setTextCursor(cursor)
 
-                elif kind == "log":
-                    stamp = datetime.now().strftime("%H:%M:%S")
-                    self.logbox.insert("end", f"[{stamp}] {payload}\n")
-                    self.logbox.see("end")
+    def _on_bulk_progress(self, idx: int, total: int, num: str, status: str):
+        pct = idx / max(1, total)
+        self.bulk_progress.setValue(int(pct * 1000))
+        self.bulk_status_label.setText(f"Call {idx} of {total} ({int(pct * 100)}%): {num} [{status}]")
 
-                elif kind == "bulk_progress":
-                    idx, total, num, status = payload
-                    pct = idx / max(1, total)
-                    self.bulk_progress.set(pct)
-                    self.bulk_status_label.configure(
-                        text=f"Call {idx} of {total} ({int(pct*100)}%): {num} [{status}]"
-                    )
+    def _on_single_done(self):
+        self.single_call_btn.setEnabled(True)
+        self.start_bulk_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
 
-                elif kind == "single_done":
-                    self.single_call_btn.configure(state="normal")
-                    self.start_bulk_btn.configure(state="normal")
-                    self.stop_btn.configure(state="disabled")
+    def _on_bulk_done(self):
+        self.single_call_btn.setEnabled(True)
+        self.start_bulk_btn.setEnabled(True)
+        self.pause_bulk_btn.setEnabled(False)
+        self.pause_bulk_btn.setText("Pause")
+        self.stop_btn.setEnabled(False)
+        self.bulk_status_label.setText("Bulk run complete.")
 
-                elif kind == "bulk_done":
-                    self.single_call_btn.configure(state="normal")
-                    self.start_bulk_btn.configure(state="normal")
-                    self.pause_bulk_btn.configure(state="disabled", text="Pause")
-                    self.stop_btn.configure(state="disabled")
-                    self.bulk_status_label.configure(text="Bulk run complete.")
-
-        except queue.Empty:
-            pass
-
-        self.root.after(150, self.process_queue)
-
-    def close(self):
+    def closeEvent(self, event):
         self.stop_test.set()
         self.bulk_paused.clear()
-        # End any active call immediately
         if self.serial:
             with contextlib.suppress(Exception):
                 send_key(self.serial, "KEYCODE_ENDCALL")
-        # Cancel divert in background if active, give it 1s then destroy
         if self.call_guard.active:
-            t = threading.Thread(target=self.call_guard.stop, daemon=True)
-            t.start()
             with contextlib.suppress(Exception):
-                t.join(timeout=1.0)  # Brief wait so the MMI dispatch fires
-        self.root.destroy()
+                self.call_guard.stop()
+        with self._worker_lock:
+            workers = list(self._active_workers)
+        for w in workers:
+            with contextlib.suppress(Exception):
+                if w.isRunning():
+                    w.wait(1000)
+        super().closeEvent(event)
+
 
 if __name__ == "__main__":
-    App().root.mainloop()
+    qt_app = QApplication.instance() or QApplication(sys.argv)
+    window = App()
+    window.show()
+    sys.exit(qt_app.exec())

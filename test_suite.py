@@ -2,10 +2,16 @@
 Automated unit tests for ADB Alert & Bulk Call Manager Pro.
 """
 
+import os
 import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication
 
 from adb_alert_call_manager_pro import (
     CONFIG_FILE,
+    App,
     TerminalCaptureStream,
     _mmi_safe_number,
     is_incoming_call_ringing,
@@ -97,6 +103,32 @@ class TestCallManager(unittest.TestCase):
         stream = TerminalCaptureStream(None, CONFIG_FILE)
         self.assertFalse(stream.isatty())
         stream.flush()
+
+    def test_pyqt6_main_window_offscreen_smoke(self):
+        qt_app = QApplication.instance() or QApplication([])
+        window = App(start_bootstrap=False)
+        try:
+            self.assertEqual(window.windowTitle(), "ADB Device Alert & Bulk Call Console PRO")
+            window.number_box.setPlainText("9820806052\n09820806053\n9820806052")
+            window.sync_numbers_from_box()
+            self.assertEqual(window.numbers, ["+919820806052", "+919820806053"])
+            self.assertEqual(window.num_label.text(), "2 unique numbers")
+
+            window.clear_numbers()
+            self.assertEqual(window.numbers, [])
+            self.assertEqual(window.num_label.text(), "0 unique numbers")
+
+            window.device_auth_state = "unauthorized"
+            window.update_auth_banner()
+            self.assertFalse(window.warn_banner.isHidden())
+
+            window.device_auth_state = "device"
+            window.update_auth_banner()
+            self.assertTrue(window.warn_banner.isHidden())
+            qt_app.processEvents()
+        finally:
+            window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

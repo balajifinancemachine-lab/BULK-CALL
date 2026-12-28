@@ -1,0 +1,13 @@
+[package]
+name = "bulk_call_manager"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+chrono = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

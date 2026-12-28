@@ -236,7 +236,7 @@ func main() {
 	})
 
 	if !*noBrowser {
-		go func() { time.Sleep(250 * time.Millisecond); openAppContainer(url) }()
+		go func() { _ = http.Serve(ln, mux) }(); runAppFyneGUI(url); return
 	}
 	_ = http.Serve(ln, mux)
 }

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ADB Bulk Call Console</title>
+<style>
+  :root{ --bg:#f1f5f9; --panel:#fff; --panel2:#f8fafc; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --accent:#059669; --danger:#dc2626; --shadow:0 10px 30px rgba(15,23,42,.08); }
+  [data-theme="dark"]{ --bg:#090e17; --panel:#111827; --panel2:#1b2434; --text:#f1f5f9; --muted:#94a3b8; --border:#1f2937; --accent:#10b981; --danger:#ef4444; --shadow:0 12px 34px rgba(0,0,0,.45); }
+  *{ box-sizing:border-box; } body{ margin:0; font-family:"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  .wrap{ max-width:1180px; margin:0 auto; padding:24px; }
+  .top{ display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:20px; }
+  .logo{ width:42px; height:42px; border-radius:12px; background:linear-gradient(135deg,#059669,#0ea5e9); color:#fff; font-weight:800; display:grid; place-items:center; }
+  .card{ background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:18px; box-shadow:var(--shadow); margin-bottom:16px; }
+  .btn{ border:1px solid var(--border); background:var(--panel2); color:var(--text); padding:9px 14px; border-radius:10px; font-weight:600; font-size:13px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }
+  .btn.primary{ background:var(--accent); color:#fff; border:none; }
+  .btn.danger{ background:var(--danger); color:#fff; border:none; }
+  input,select,textarea{ padding:9px 12px; border-radius:10px; border:1px solid var(--border); background:var(--panel2); color:var(--text); font-size:13px; }
+  pre{ background:var(--panel2); border:1px solid var(--border); border-radius:12px; padding:12px; font-size:12px; max-height:240px; overflow:auto; white-space:pre-wrap; }
+  .row{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .sub{ font-size:12px; color:var(--muted); }
+  .toast{ position:fixed; top:18px; right:18px; background:var(--panel); border:1px solid var(--accent); padding:10px 16px; border-radius:12px; box-shadow:var(--shadow); display:none; font-weight:600; font-size:13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="row" style="gap:12px"><div class="logo">BC</div><div><b style="font-size:19px">ADB Bulk Call Console</b><div class="sub">Go Native &bull; Multi-SIM Calling &amp; MMI Divert</div></div></div>
+    <div class="row">
+      <a class="btn" href="/api/source.zip">Download Source (.zip)</a>
+      <button class="btn" onclick="extractSrc()">Extract Codebase</button>
+      <button class="btn" onclick="document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark'">Theme</button>
+      <button class="btn" onclick="fetch('/api/shutdown',{method:'POST'}).then(()=>window.close())">Quit</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <div class="row">
+        <label class="sub">Device:</label>
+        <select id="dev" style="min-width:260px"></select>
+        <button class="btn" onclick="refresh()">Refresh ADB</button>
+        <button class="btn" onclick="battery()">Battery Status</button>
+      </div>
+      <div class="sub" id="srcInfo"></div>
+    </div>
+  </div>
+  <div class="card">
+    <b>Direct Dial / MMI Control</b>
+    <div class="row" style="margin-top:10px">
+      <input id="num" placeholder="+919876543210 or *21*number#" style="min-width:260px">
+      <button class="btn primary" onclick="dial()">Call / Dial</button>
+      <button class="btn danger" onclick="hangup()">End Call</button>
+      <button class="btn" onclick="document.getElementById('num').value='##21#';dial()">Cancel Divert (##21#)</button>
+    </div>
+  </div>
+  <div class="card">
+    <b>Console Output</b>
+    <pre id="out">Ready. Connect an Android device via USB/Wi-Fi ADB and click Refresh ADB.</pre>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+function toast(m){ const t=document.getElementById('toast'); t.textContent=m; t.style.display='block'; clearTimeout(t._t); t._t=setTimeout(()=>t.style.display='none',2800); }
+function log(s){ const o=document.getElementById('out'); o.textContent = `[${new Date().toLocaleTimeString()}] ${s}\n` + o.textContent; }
+async function refresh(){
+  const j = await (await fetch('/api/devices')).json();
+  const sel = document.getElementById('dev');
+  const list = j.devices || [];
+  sel.innerHTML = list.map(d=>`<option value="${d.serial}">${d.serial} (${d.state})</option>`).join('') || '<option value="">No ADB devices found</option>';
+  log(`Found ${list.length} ADB device(s).`);
+}
+async function dial(){
+  const serial = document.getElementById('dev').value;
+  const number = document.getElementById('num').value.trim();
+  if(!number) return toast('Enter a number');
+  const j = await (await fetch('/api/dial',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial,number})})).json();
+  log((j.ok?'Dialed ':'Error dialing ') + number + (j.output?': '+j.output.trim():''));
+}
+async function hangup(){
+  const serial = document.getElementById('dev').value;
+  const j = await (await fetch('/api/hangup?serial='+encodeURIComponent(serial))).json();
+  log(j.ok?'Sent ENDCALL':'Hangup error: '+j.output);
+}
+async function battery(){
+  const serial = document.getElementById('dev').value;
+  const j = await (await fetch('/api/battery?serial='+encodeURIComponent(serial))).json();
+  log(j.output || 'No output');
+}
+async function extractSrc(){ const j=await (await fetch('/api/extract-source',{method:'POST'})).json(); toast(j.ok?('Extracted to '+j.path):j.error); }
+(async()=>{
+  const info = await (await fetch('/api/info')).json();
+  document.getElementById('srcInfo').textContent = `Embedded source: ${info.source_size_kb} KB`;
+  refresh();
+})();
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""
+﻿"""
 ADB Device Alert & Bulk Call Console PRO
 
 Controlled internal device-testing & bulk calling console.
@@ -14,7 +14,7 @@ Key Features:
 - Binary UTF-8 Subprocess Safety (prevents Windows CP1252 charmap decode crashes)
 - Carrier-Level Call Divert Guard:
   * On START: Prompts for a divert-to number, then sets unconditional call divert (*21*<number>#)
-    so ALL incoming calls are forwarded at the network/tower level—no phone rings, no interruption.
+    so ALL incoming calls are forwarded at the network/tower levelâ€”no phone rings, no interruption.
   * On STOP (manual) or completion: Automatically cancels all diverts (##21#).
   * Duplicate numbers in the queue are automatically removed before each run.
 - Precise Android 14/15/16 multi-SIM call state telemetry (ALERTING, DIALING, ACTIVE, IDLE)
@@ -238,6 +238,8 @@ def locate_adb():
         SCRCPY_DIR / exe("adb"),
         ADB_DIR / exe("adb"),
         Path(shutil.which("adb") or ""),
+        Path(os.path.expandvars(r"%ANDROID_HOME%\platform-tools\adb.exe")),
+        Path(r"C:\ProgramData\Android\Sdk\platform-tools\adb.exe"),
         Path(os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe")),
         Path(os.path.expandvars(r"%USERPROFILE%\AppData\Local\Android\Sdk\platform-tools\adb.exe")),
     ]
@@ -849,8 +851,8 @@ class CallDivertGuard:
         safe_num = _mmi_safe_number(divert_number)
         self.divert_number = divert_number
         mmi = f"*21*{safe_num}#"
-        self.app.putlog(f"📲 Setting carrier call divert: {mmi}  (forwarding to {divert_number})")
-        self.app.putlog("⏳ Waiting for carrier to confirm divert before starting calls...")
+        self.app.putlog(f"ðŸ“² Setting carrier call divert: {mmi}  (forwarding to {divert_number})")
+        self.app.putlog("â³ Waiting for carrier to confirm divert before starting calls...")
         serial = self.app.serial
         self._ready.clear()
 
@@ -858,10 +860,10 @@ class CallDivertGuard:
             try:
                 _dial_mmi_and_dismiss(serial, mmi, wait_s=3.5)
                 LOGGER.info("Call divert MMI complete: %s", mmi)
-                self.app.putlog("✅ Carrier divert confirmed. Starting calls now.")
+                self.app.putlog("âœ… Carrier divert confirmed. Starting calls now.")
             except Exception as exc:  # noqa: BLE001
                 LOGGER.error("Divert MMI error: %s", exc)
-                self.app.putlog(f"⚠️ Divert MMI may not have completed: {exc}")
+                self.app.putlog(f"âš ï¸ Divert MMI may not have completed: {exc}")
             finally:
                 self._ready.set()
 
@@ -885,7 +887,7 @@ class CallDivertGuard:
             return
         serial = self.app.serial
         with contextlib.suppress(Exception):
-            self.app.putlog("📲 Cancelling all call diverts (##21#)...")
+            self.app.putlog("ðŸ“² Cancelling all call diverts (##21#)...")
 
         def _do():
             try:
@@ -1068,7 +1070,7 @@ class DivertNumberDialog(QDialog):
         lbl_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #f8fafc;")
         layout.addWidget(lbl_title)
 
-        lbl_sub = QLabel("Carrier sets *21*<number># divert — no incoming ring on device.")
+        lbl_sub = QLabel("Carrier sets *21*<number># divert â€” no incoming ring on device.")
         lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_sub.setStyleSheet("font-size: 11px; color: #94a3b8;")
         layout.addWidget(lbl_sub)
@@ -1226,13 +1228,13 @@ class App(QMainWindow):
         title_lbl.setObjectName("TitleLabel")
         title_box.addWidget(title_lbl)
 
-        self.tool_status = QLabel("Bootstrapping ADB & scrcpy…")
+        self.tool_status = QLabel("Bootstrapping ADB & scrcpyâ€¦")
         self.tool_status.setObjectName("MutedLabel")
         title_box.addWidget(self.tool_status)
         head_layout.addLayout(title_box, stretch=1)
 
         # Call divert guard indicator in header
-        self.guard_badge = QLabel("Call Divert: ✅ OFF (Normal)")
+        self.guard_badge = QLabel("Call Divert: âœ… OFF (Normal)")
         self.guard_badge.setStyleSheet("font-size: 12px; font-weight: 700; color: #4ade80;")
         head_layout.addWidget(self.guard_badge)
 
@@ -1261,7 +1263,7 @@ class App(QMainWindow):
         warn_layout = QHBoxLayout(self.warn_banner)
         warn_layout.setContentsMargins(14, 8, 14, 8)
         self.warn_label = QLabel(
-            "⚠️ DEVICE UNAUTHORIZED: Check phone screen, check 'Always allow from this computer' and tap 'Allow'."
+            "âš ï¸ DEVICE UNAUTHORIZED: Check phone screen, check 'Always allow from this computer' and tap 'Allow'."
         )
         self.warn_label.setWordWrap(True)
         self.warn_label.setStyleSheet("font-weight: 700; font-size: 13px; color: #ffffff;")
@@ -1584,7 +1586,7 @@ class App(QMainWindow):
         self.run_in_worker(self.bootstrap_worker)
 
     def bootstrap_worker(self):
-        self.status_signal.emit("Checking ADB & scrcpy…")
+        self.status_signal.emit("Checking ADB & scrcpyâ€¦")
         a, s = bootstrap_tools(lambda msg: self.status_signal.emit(msg))
         self.tools_signal.emit(a, s)
         self._refresh()
@@ -1747,12 +1749,12 @@ class App(QMainWindow):
                 return True
 
             if state == "RINGING" and CONFIG.get("auto_reject_incoming_calls", True):
-                self.putlog("🛡️ Incoming call ringing while waiting for idle — auto-rejecting to preserve queue...")
+                self.putlog("ðŸ›¡ï¸ Incoming call ringing while waiting for idle â€” auto-rejecting to preserve queue...")
                 reject_current_call(self.serial)
 
             if auto_recover and not tried_recovery and (time.monotonic() > end - (timeout / 2.0)):
                 tried_recovery = True
-                self.putlog(f"Modem busy ({state}) while waiting for idle — attempting auto-recovery...")
+                self.putlog(f"Modem busy ({state}) while waiting for idle â€” attempting auto-recovery...")
                 reject_current_call(self.serial)
                 send_key(self.serial, "KEYCODE_HOME")
 
@@ -1771,7 +1773,7 @@ class App(QMainWindow):
 
         try:
             if not self.wait_for_idle(CONFIG.get("wait_for_idle_seconds", 2.0)):
-                self.putlog("Radio modem not IDLE — performing aggressive cleanup before dialing...")
+                self.putlog("Radio modem not IDLE â€” performing aggressive cleanup before dialing...")
                 reject_current_call(self.serial)
                 send_key(self.serial, "KEYCODE_HOME")
                 time.sleep(0.4)
@@ -1784,7 +1786,7 @@ class App(QMainWindow):
 
             set_volume(self.serial, 0, CONFIG.get("call_volume_percent", 80))
 
-            self.putlog(f"[{call_idx}/{total_calls}] Dialing → {number}")
+            self.putlog(f"[{call_idx}/{total_calls}] Dialing â†’ {number}")
             ok, msg = start_call(self.serial, number)
             if not ok:
                 raise RuntimeError(f"am start CALL failed: {msg}")
@@ -1801,7 +1803,7 @@ class App(QMainWindow):
                 self.state_signal.emit(state)
 
                 if state == "RINGING" and CONFIG.get("auto_reject_incoming_calls", True):
-                    self.putlog(f"🛡️ Incoming call ringing during dialing of {number} — auto-rejecting incoming call...")
+                    self.putlog(f"ðŸ›¡ï¸ Incoming call ringing during dialing of {number} â€” auto-rejecting incoming call...")
                     reject_current_call(self.serial)
                     time.sleep(0.3)
                     continue
@@ -1922,7 +1924,7 @@ class App(QMainWindow):
             CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2), encoding="utf-8")
             self.call_guard.start(divert_num)
         else:
-            self.putlog("Call divert skipped — placing direct single call.")
+            self.putlog("Call divert skipped â€” placing direct single call.")
 
         def worker():
             if divert_num:
@@ -1977,7 +1979,7 @@ class App(QMainWindow):
             CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2), encoding="utf-8")
             self.call_guard.start(divert_num)
         else:
-            self.putlog("Call divert skipped — placing direct bulk calls.")
+            self.putlog("Call divert skipped â€” placing direct bulk calls.")
 
         numbers_snapshot = list(self.numbers)
 
@@ -2036,7 +2038,7 @@ class App(QMainWindow):
             adb_cmd("shell", "cmd", "telecom", "cleanup-stuck-calls", serial=self.serial, timeout=2)
         if self.call_guard.active:
             self.run_in_worker(self.call_guard.stop)
-        self.putlog("STOP requested — ending active call and cancelling any active divert.")
+        self.putlog("STOP requested â€” ending active call and cancelling any active divert.")
 
     def _on_status(self, payload: str):
         self.tool_status.setText(payload)
@@ -2045,7 +2047,7 @@ class App(QMainWindow):
         self.tool_status.setText(
             f"ADB: {'READY' if adb_ok else 'FAILED'}   |   scrcpy: {'READY' if scrcpy_ok else 'FAILED'}"
         )
-        self.putlog(f"Tool check → ADB={adb_ok}, scrcpy={scrcpy_ok}")
+        self.putlog(f"Tool check â†’ ADB={adb_ok}, scrcpy={scrcpy_ok}")
 
     def _on_devices(self, payload: list):
         vals = [f"{s} | {st}" for s, st in payload]
@@ -2077,10 +2079,10 @@ class App(QMainWindow):
     def _on_guard_state(self, is_active: bool):
         divert_num = CONFIG.get("last_divert_number", "")
         if is_active:
-            self.guard_badge.setText(f"Call Divert: 📲 ACTIVE → {divert_num}")
+            self.guard_badge.setText(f"Call Divert: ðŸ“² ACTIVE â†’ {divert_num}")
             self.guard_badge.setStyleSheet("font-size: 12px; font-weight: 700; color: #f59e0b;")
         else:
-            self.guard_badge.setText("Call Divert: ✅ OFF (Normal)")
+            self.guard_badge.setText("Call Divert: âœ… OFF (Normal)")
             self.guard_badge.setStyleSheet("font-size: 12px; font-weight: 700; color: #4ade80;")
 
     def _on_log(self, payload: str):

@@ -23,3 +23,7 @@ test_results.csv
 # OS specific files
 Thumbs.db
 .DS_Store
+# Go packaging artifacts
+*.exe
+go-app/source.zip
+extracted_source/

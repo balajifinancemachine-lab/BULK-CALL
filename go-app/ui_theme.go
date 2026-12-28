@@ -13,47 +13,47 @@ func (m htmlLikeTheme) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.C
 	if m.dark {
 		switch n {
 		case theme.ColorNameBackground:
-			return color.RGBA{9, 14, 26, 255}
+			return color.RGBA{12, 16, 28, 255}
 		case theme.ColorNameOverlayBackground, theme.ColorNameMenuBackground:
-			return color.RGBA{17, 24, 44, 255}
+			return color.RGBA{20, 27, 45, 255}
 		case theme.ColorNameInputBackground:
-			return color.RGBA{19, 28, 51, 255}
+			return color.RGBA{22, 31, 52, 255}
 		case theme.ColorNameButton:
-			return color.RGBA{36, 51, 84, 255}
+			return color.RGBA{38, 52, 86, 255}
 		case theme.ColorNameHover:
-			return color.RGBA{50, 72, 120, 255}
+			return color.RGBA{56, 76, 124, 255}
 		case theme.ColorNamePressed:
-			return color.RGBA{65, 93, 153, 255}
+			return color.RGBA{72, 98, 158, 255}
 		case theme.ColorNamePrimary:
-			return color.RGBA{99, 102, 241, 255}
+			return color.RGBA{109, 106, 248, 255}
 		case theme.ColorNameFocus:
-			return color.RGBA{129, 140, 248, 255}
+			return color.RGBA{147, 145, 255, 255}
 		case theme.ColorNameSuccess:
-			return color.RGBA{16, 185, 129, 255}
+			return color.RGBA{16, 198, 138, 255}
 		case theme.ColorNameWarning:
-			return color.RGBA{245, 158, 11, 255}
+			return color.RGBA{251, 174, 40, 255}
 		case theme.ColorNameError:
-			return color.RGBA{244, 63, 94, 255}
+			return color.RGBA{248, 82, 110, 255}
 		case theme.ColorNameForeground:
 			return color.RGBA{248, 250, 252, 255}
 		case theme.ColorNameDisabled:
-			return color.RGBA{203, 213, 225, 255}
+			return color.RGBA{214, 224, 236, 255}
 		case theme.ColorNamePlaceHolder:
-			return color.RGBA{148, 163, 184, 255}
+			return color.RGBA{156, 172, 196, 255}
 		case theme.ColorNameSeparator:
-			return color.RGBA{46, 61, 94, 255}
+			return color.RGBA{52, 68, 104, 255}
 		case theme.ColorNameScrollBar:
-			return color.RGBA{71, 85, 105, 190}
+			return color.RGBA{99, 118, 160, 185}
 		}
 		return theme.DefaultTheme().Color(n, theme.VariantDark)
 	}
 	switch n {
 	case theme.ColorNameBackground:
-		return color.RGBA{244, 246, 251, 255}
+		return color.RGBA{246, 247, 252, 255}
 	case theme.ColorNameInputBackground:
 		return color.RGBA{255, 255, 255, 255}
 	case theme.ColorNamePrimary:
-		return color.RGBA{79, 70, 229, 255}
+		return color.RGBA{88, 80, 236, 255}
 	case theme.ColorNameDisabled:
 		return color.RGBA{51, 65, 85, 255}
 	}
@@ -68,17 +68,17 @@ func (m htmlLikeTheme) Size(n fyne.ThemeSizeName) float32 {
 	case theme.SizeNameText:
 		return 13.5
 	case theme.SizeNameHeadingText:
-		return 20
+		return 21
 	case theme.SizeNameSubHeadingText:
-		return 15
+		return 15.5
 	case theme.SizeNameCaptionText:
 		return 11.5
 	case theme.SizeNamePadding:
-		return 10
+		return 11
 	case theme.SizeNameInnerPadding:
-		return 12
+		return 13
 	case theme.SizeNameInputRadius, theme.SizeNameSelectionRadius:
-		return 12
+		return 14
 	case theme.SizeNameScrollBar:
 		return 10
 	}

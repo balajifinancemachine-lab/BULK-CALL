@@ -1,12 +1,15 @@
 package main
 
 import (
-	"fmt"
-	"os"
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -15,15 +18,29 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+func bcGet(u string) string {
+	c := http.Client{Timeout: 8 * time.Second}
+	r, err := c.Get(u)
+	if err != nil {
+		return "Error: " + err.Error()
+	}
+	defer r.Body.Close()
+	b, _ := io.ReadAll(r.Body)
+	var buf bytes.Buffer
+	if json.Indent(&buf, b, "", "  ") == nil {
+		return buf.String()
+	}
+	return string(b)
+}
+
 func runAppFyneGUI(apiURL string) {
-	a := app.NewWithID("com.jmd." + strings.ToLower(strings.ReplaceAll(appTitle, " ", "")))
+	a := app.NewWithID("com.jmd.bulkcall")
 	isDark := true
 	a.Settings().SetTheme(theme.DarkTheme())
-
 	w := a.NewWindow(appTitle + " — Native Go (Fyne)")
-	w.Resize(fyne.NewSize(1080, 700))
+	w.Resize(fyne.NewSize(1100, 720))
 
-	statusLbl := widget.NewLabel("Ready | " + apiURL)
+	status := widget.NewLabel("Ready")
 	themeBtn := widget.NewButton("Light Theme", nil)
 	themeBtn.OnTapped = func() {
 		isDark = !isDark
@@ -37,61 +54,81 @@ func runAppFyneGUI(apiURL string) {
 	}
 	header := container.NewBorder(nil, nil,
 		widget.NewLabelWithStyle(appTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		container.NewHBox(statusLbl, themeBtn),
+		container.NewHBox(status, themeBtn),
 	)
 
-	fileView := widget.NewMultiLineEntry()
-	fileView.Disable()
-	refreshFiles := func() {
-		ents, err := os.ReadDir(appDir)
+	devOut := widget.NewMultiLineEntry()
+	devOut.Disable()
+	loadDevs := func() { devOut.SetText(bcGet(apiURL + "/api/devices")); status.SetText("Devices refreshed") }
+	loadDevs()
+	devTab := container.NewBorder(
+		container.NewHBox(
+			widget.NewButton("Refresh Devices", loadDevs),
+			widget.NewButton("Check Battery", func() { devOut.SetText(bcGet(apiURL + "/api/battery")); status.SetText("Battery checked") }),
+		),
+		nil, nil, nil, devOut,
+	)
+
+	serial := widget.NewEntry()
+	serial.SetPlaceHolder("Optional device serial")
+	phone := widget.NewEntry()
+	phone.SetPlaceHolder("Phone number to dial")
+	dialOut := widget.NewMultiLineEntry()
+	dialOut.Disable()
+	dialBtn := widget.NewButton("Dial Number", func() {
+		body, _ := json.Marshal(map[string]string{"serial": strings.TrimSpace(serial.Text), "phone": strings.TrimSpace(phone.Text)})
+		resp, err := http.Post(apiURL+"/api/dial", "application/json", bytes.NewReader(body))
 		if err != nil {
-			fileView.SetText("Error: " + err.Error())
+			dialOut.SetText("Error: " + err.Error())
 			return
 		}
-		var sb strings.Builder
-		sb.WriteString("Directory: " + appDir + "\n\n")
-		for _, e := range ents {
-			kind := "FILE"
-			if e.IsDir() {
-				kind = "DIR "
-			}
-			info, _ := e.Info()
-			var sz int64
-			if info != nil {
-				sz = info.Size()
-			}
-			sb.WriteString(fmt.Sprintf("[%s]  %-36s  %10d bytes\n", kind, e.Name(), sz))
-		}
-		fileView.SetText(sb.String())
-	}
-	refreshFiles()
-
-	openFolderBtn := widget.NewButton("Open Folder", func() {
-		cmd := exec.Command("explorer.exe", appDir)
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
-		_ = cmd.Start()
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		dialOut.SetText(string(b))
+		status.SetText("Dial sent")
 	})
-	extractBtn := widget.NewButton("Extract Source", func() {
-		dest := filepath.Join(appDir, "extracted_source")
-		if err := extractSource(dest); err != nil {
-			statusLbl.SetText("Extract error: " + err.Error())
-		} else {
-			statusLbl.SetText("Extracted to " + dest)
-			refreshFiles()
+	dialBtn.Importance = widget.HighImportance
+	hangBtn := widget.NewButton("Hang Up", func() {
+		body, _ := json.Marshal(map[string]string{"serial": strings.TrimSpace(serial.Text)})
+		resp, err := http.Post(apiURL+"/api/hangup", "application/json", bytes.NewReader(body))
+		if err != nil {
+			dialOut.SetText("Error: " + err.Error())
+			return
 		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		dialOut.SetText(string(b))
+		status.SetText("Hangup sent")
 	})
-	extractBtn.Importance = widget.HighImportance
-
-	toolbar := container.NewHBox(
-		widget.NewButton("Refresh Files", refreshFiles),
-		openFolderBtn,
-		extractBtn,
+	hangBtn.Importance = widget.DangerImportance
+	dialTab := container.NewBorder(
+		container.NewVBox(widget.NewForm(widget.NewFormItem("Serial", serial), widget.NewFormItem("Phone", phone)), container.NewHBox(dialBtn, hangBtn)),
+		nil, nil, nil, dialOut,
 	)
 
-	w.SetContent(container.NewBorder(
-		container.NewVBox(header, widget.NewSeparator(), toolbar),
-		nil, nil, nil,
-		fileView,
-	))
+	infoView := widget.NewMultiLineEntry()
+	infoView.Disable()
+	infoView.SetText(bcGet(apiURL + "/api/info"))
+	srcTab := container.NewBorder(
+		container.NewHBox(
+			widget.NewButton("Open Folder", func() { cmd := exec.Command("explorer.exe", appDir); cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}; _ = cmd.Start() }),
+			widget.NewButton("Extract Source", func() {
+				if err := extractSource(filepath.Join(appDir, "extracted_source")); err != nil {
+					status.SetText("Error: " + err.Error())
+				} else {
+					status.SetText("Source extracted")
+				}
+			}),
+		),
+		nil, nil, nil, infoView,
+	)
+
+	tabs := container.NewAppTabs(
+		container.NewTabItem("Devices", devTab),
+		container.NewTabItem("Dialer", dialTab),
+		container.NewTabItem("Info & Source", srcTab),
+	)
+	tabs.SetTabLocation(container.TabLocationLeading)
+	w.SetContent(container.NewBorder(header, nil, nil, nil, tabs))
 	w.ShowAndRun()
 }

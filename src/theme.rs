@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -79,25 +80,25 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.faint_bg_color = p.card_alt;
     visuals.extreme_bg_color = if dark { Color32::from_rgb(15, 23, 42) } else { Color32::from_rgb(241, 245, 249) };
     visuals.selection.bg_fill = p.indigo;
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     visuals.widgets.noninteractive.bg_fill = p.card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
 
     visuals.widgets.inactive.bg_fill = p.card;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
 
     visuals.widgets.hovered.bg_fill = p.pill_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.indigo);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.indigo);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
 
     visuals.widgets.active.bg_fill = p.indigo;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(10);
 
     ctx.set_visuals(visuals);
@@ -112,11 +113,12 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
 pub fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.card)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(14))
 }
 
+#[allow(dead_code)]
 pub fn tinted_badge(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) {
     egui::Frame::new()
         .fill(bg)
@@ -137,6 +139,7 @@ pub fn accent_btn(ui: &mut egui::Ui, label: &str, bg: Color32) -> egui::Response
     )
 }
 
+#[allow(dead_code)]
 pub fn nav_pill(ui: &mut egui::Ui, p: &Palette, active: bool, label: &str) -> egui::Response {
     let (bg, fg) = if active { (p.indigo, Color32::WHITE) } else { (Color32::TRANSPARENT, p.text) };
     ui.add(
@@ -151,7 +154,7 @@ pub fn nav_pill(ui: &mut egui::Ui, p: &Palette, active: bool, label: &str) -> eg
 pub fn stat_card(ui: &mut egui::Ui, p: &Palette, badge_bg: Color32, badge_fg: Color32, icon: &str, value: &str, label: &str) {
     egui::Frame::new()
         .fill(if p.dark { p.card_alt } else { badge_bg.linear_multiply(0.32) })
-        .stroke(Stroke::new(1.0, badge_bg))
+        .stroke(Stroke::new(1.0_f32, if p.dark { p.border } else { badge_bg }))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -196,7 +199,7 @@ pub fn header_bar(
                 ui.label(RichText::new(subtitle).size(12.0).color(p.muted));
             });
             ui.add_space(8.0);
-            tinted_badge(ui, "ADMIN", p.pill_bg, p.pill_text);
+            if is_process_elevated() { tinted_badge(ui, "ADMIN", p.pill_bg, p.pill_text); }
             egui::Frame::new()
                 .fill(p.ok_bg)
                 .corner_radius(egui::CornerRadius::same(20))
@@ -214,7 +217,7 @@ pub fn header_bar(
                     .add(
                         egui::Button::new(RichText::new(toggle).strong().color(p.text))
                             .fill(p.card_alt)
-                            .stroke(Stroke::new(1.0, p.border))
+                            .stroke(Stroke::new(1.0_f32, p.border))
                             .corner_radius(CornerRadius::same(20)),
                     )
                     .clicked()
@@ -226,3 +229,30 @@ pub fn header_bar(
         });
     });
 }
+
+
+#[cfg(windows)]
+fn is_process_elevated() -> bool {
+    extern "system" {
+        fn OpenProcessToken(proc_h: *mut std::ffi::c_void, access: u32, tok: *mut *mut std::ffi::c_void) -> i32;
+        fn GetTokenInformation(tok: *mut std::ffi::c_void, cls: u32, info: *mut std::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+    unsafe {
+        let mut tok: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut elev: u32 = 0;
+        let mut ret: u32 = 0;
+        let ok = GetTokenInformation(tok, TOKEN_ELEVATION, (&mut elev as *mut u32).cast(), 4, &mut ret);
+        let _ = CloseHandle(tok);
+        ok != 0 && elev != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_elevated() -> bool { false }

@@ -201,14 +201,14 @@ pub fn header_bar(
             ui.add_space(8.0);
             if is_process_elevated() { tinted_badge(ui, "ADMIN", p.pill_bg, p.pill_text); }
             egui::Frame::new()
-                .fill(p.ok_bg)
+                .fill(if status.to_ascii_lowercase().contains("err") || status.to_ascii_lowercase().contains("fail") || status.to_ascii_lowercase().contains("invalid") { Color32::from_rgb(254, 226, 226) } else { p.ok_bg })
                 .corner_radius(egui::CornerRadius::same(20))
                 .inner_margin(egui::Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(r.center(), 3.5, p.ok_text);
-                        ui.label(RichText::new(status).size(12.0).strong().color(p.ok_text));
+                        ui.label(RichText::new(status).size(12.0).strong().color(if status.to_ascii_lowercase().contains("err") || status.to_ascii_lowercase().contains("fail") || status.to_ascii_lowercase().contains("invalid") { Color32::from_rgb(185, 28, 28) } else { p.ok_text }));
                     });
                 });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

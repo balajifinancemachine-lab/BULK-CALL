@@ -27,3 +27,5 @@ Thumbs.db
 target/
 *.exe
 *.lnk
+
+config.json

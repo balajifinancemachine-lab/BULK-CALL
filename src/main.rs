@@ -222,6 +222,7 @@ impl eframe::App for BulkCallApp {
                     }
                     if accent_btn(ui, "Reset Count", p.amber).clicked() {
                         self.calls_placed = 0;
+                        self.status = "Count reset".to_string();
                     }
                 });
             });
